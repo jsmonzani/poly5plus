@@ -5,7 +5,7 @@
  *   oscillator (polyBLEP saw / square, triangle, sine) + pink noise -> lowpass (TPT state-variable filter, the same
  *   response as Web Audio's biquad with Q in dB) with an envelope on the cutoff -> VCA (attack, 80 ms decay to 70 %,
  *   release), all as poly5.html's noteOn / releaseV shape them. 12 voices are shared by the 5 channels.
- *   ROUND ROBIN is the default: each note goes to the next synth. Also UNISON and POLY (multitimbral).
+ *   ROUND ROBIN is the default: each note goes to the next synth. Also UNISON, RANDOM and SINGLE (multitimbral).
  *
  *   The panel: see app_main (hold FX / SEL / ENV / LFO / EDIT for synth 1..5, ALGORITHM = NOISE, SEQ = RANDOM).
  *   MIDI in    USB and TRS: note on / off, channel N plays the channels listening on N
@@ -69,7 +69,8 @@ typedef struct {
     uint8_t tp_wow, tp_flut, tp_age, tp_fail;  /* LOFI, the tape: slow drift of the pitch, fast flutter, how worn (dull and thin), how often it fails (dropouts, hiss) */
     uint8_t fx_off;                             /* bits: an effect switched off: 0 saturation, 1 filter, 2 delay, 3 reverb, 4 bit reduction, 5 mastering */
     uint8_t arp;                                /* the arpeggiator's style (0: off) */
-    uint8_t spare[2];
+    uint8_t key;                                /* the key: bits 0-3 its root (0: C .. 11: B), bits 4-7 the scale (0: none: every note as played) */
+    uint8_t spare;
 } preset_t;
 
 /* The factory patches: one for every way of playing, two ambient, two industrial; each leans on the master effects.
@@ -77,7 +78,7 @@ typedef struct {
  * patch's 15 letters: FACTORY_NAME.) */
 #include "poly5_patches.h"
 #define NFACTORY (sizeof FACTORY / sizeof FACTORY[0])
-#define POLY5_VER "1.0"                        /* shown on the startup animation: raise it with every release */
+#define POLY5_VER "1.3"                        /* shown on the startup animation: raise it with every release */
 static volatile chan_t chan[NCH];
 /* LENGTH (KNOB 2 on PLAY): every synth's release, and its decay if it has one, this much longer or shorter than the
  * patch says: -100 .. 0 (as the patch) .. +100. Each stops at its own end (0, 100): some get there sooner */
@@ -918,6 +919,37 @@ static void all_off(void)
     for (k = 0; k < 128u; k++) if (note_mask[k]) route_off(k);
 }
 
+/* ---- the key: a root and a scale (ARP's page: KNOB 1 and 2). With a scale chosen, every note that comes in (the keys,
+ * MIDI, the sequencer's steps) is moved to the nearest note of the key: down, when it lies between two. So whatever
+ * you play is in key; the arpeggiator and the play mode get the note as it was moved. */
+enum { SC_OFF, SC_MAJOR, SC_MINOR, SC_HARM, SC_DORIAN, SC_PHRYG, SC_LYDIAN, SC_MIXO, SC_LOCRIAN, SC_PENTMAJ, SC_PENTMIN, SC_BLUES, SC_N };
+static const uint16_t SCALE_BITS[SC_N] = {0xFFF, 0xAB5, 0x5AD, 0x9AD, 0x6AD, 0x5AB, 0xAD5, 0x6B5, 0x56B, 0x295, 0x4A9, 0x4E9};   /* bit i: i semitones over the root */
+static const char *const SCALE_NAME[SC_N] = {"OFF", "MAJOR", "MINOR", "HARMONIC MINOR", "DORIAN", "PHRYGIAN", "LYDIAN", "MIXOLYDIAN", "LOCRIAN",
+                                             "MAJOR PENTATONIC", "MINOR PENTATONIC", "BLUES"};
+static const char *const SCALE_DIAL[SC_N] = {"OFF", "MAJOR", "MINOR", "HARM", "DORIAN", "PHRYG", "LYDIAN", "MIXO", "LOCRI", "MAJ 5", "MIN 5", "BLUES"};
+static uint32_t key_root, key_scale;
+static uint32_t key_has(uint32_t note) { return SCALE_BITS[key_scale % SC_N] >> ((note + 12u - key_root % 12u) % 12u) & 1u; }
+static uint32_t key_fit(uint32_t note)          /* the note of the key nearest to it */
+{
+    uint32_t d;
+    if (!key_scale) return note;
+    for (d = 0; d < 7u; d++) {
+        if (note >= d && key_has(note - d)) return note - d;
+        if (note + d < 128u && key_has(note + d)) return note + d;
+    }
+    return note;
+}
+static uint32_t key_step(uint32_t note, int32_t d)   /* d notes of the key up (or down) from it: no key: semitones */
+{
+    int32_t n = (int32_t)key_fit(note);
+    while (d) {
+        do n += d > 0 ? 1 : -1; while (n > 0 && n < 127 && !key_has((uint32_t)n));
+        if (n <= 0 || n >= 127) break;
+        d += d > 0 ? -1 : 1;
+    }
+    return (uint32_t)(n < 0 ? 0 : n > 127 ? 127 : n);
+}
+
 /* ---- the parameters the knobs reach */
 typedef struct { const char *name, *abbr; uint8_t off, max, step; } param_t;
 #define OFF(f) ((uint8_t)__builtin_offsetof(chan_t, f))
@@ -971,39 +1003,6 @@ static void padd(uint32_t mask, const param_t *p, int32_t detents)
         }
 }
 
-/* RANDOM: a new sound for the synths in mask (poly5.html's ranges; noise more often, it is what POLY5 is about) */
-static void randomize(uint32_t mask)
-{
-    static const int8_t OCT[5] = {-1, 0, 0, 0, 1};
-    uint32_t c;
-    for (c = 0; c < NCH; c++)
-        if (mask >> c & 1u) {
-            chan[c].wave = (uint8_t)rnd(W_N);
-            chan[c].octave = OCT[rnd(5)];
-            if (chan[c].octave < 0 && (chan[c].wave == W_TRI || chan[c].wave == W_SINE)) chan[c].octave = 0;   /* a low sine is lost on small speakers */
-            chan[c].noise = (uint8_t)(rnd(100) < 50u ? 10u + rnd(60) : 0u);
-            chan[c].env_filt = (uint8_t)(20u + rnd(60));          /* a filter snap on every note */
-            chan[c].cutoff = (uint8_t)(45u + rnd(52));           /* (Poly5: from 25, which can mute a note) */
-            chan[c].reso = (uint8_t)rnd(18);
-            chan[c].attack = (uint8_t)(rnd(100) < 75u ? 0u : rnd(15));   /* mostly percussive */
-            chan[c].release = (uint8_t)(10u + rnd(55));
-            chan[c].dly = (uint8_t)(rnd(100) < 40u ? rnd(70) : 0u);
-            chan[c].rev = (uint8_t)rnd(55);
-            chan[c].tone = (uint8_t)rnd(101);
-            chan[c].drop = (uint8_t)(rnd(100) < 35u ? 10u + rnd(70) : 0u);       /* a third of them punch or fall */
-            chan[c].decay = (uint8_t)(rnd(100) < 45u ? 15u + rnd(55) : 0u);      /* nearly half die by themselves */
-            chan[c].detune = (uint8_t)(rnd(100) < 30u ? 5u + rnd(35) : 0u);
-            /* what moves the cutoff: the envelope as before, mostly Poly5's own shape; sometimes an LFO, sometimes noise */
-            chan[c].env_rate = (uint8_t)(rnd(100) < 60u ? 0u : rnd(101));
-            chan[c].lfo_depth = (uint8_t)(rnd(100) < 25u ? 20u + rnd(60) : 0u);
-            chan[c].lfo_rate = (uint8_t)rnd(101);
-            chan[c].lfo_bits = (uint8_t)(rnd(4) << 2 | (rnd(100) < 40u ? 128u : 0u));   /* any shape; often in time */
-            chan[c].nz_depth = (uint8_t)(rnd(100) < 15u ? 10u + rnd(50) : 0u);
-            chan[c].nz_rate = (uint8_t)rnd(101);
-            chan[c].sat = (uint8_t)(rnd(100) < 25u ? 15u + rnd(60) : 0u);      /* a quarter of them: driven */
-        }
-}
-
 /* ---- the screen: line art in the five synths' colours.
  * MAIN: the round robin as a carousel. Five rings on an oval, an amber arm that swings to the synth that plays
  * next; a ring fills and throws a ripple when its synth is struck, its wave runs inside it, its noise is the sparks
@@ -1014,7 +1013,8 @@ static void randomize(uint32_t mask)
 #define C_SLOT RGB(37, 40, 48)
 static const uint8_t CH_RGB[NCH][3] = {{106, 168, 240}, {240, 138, 112}, {125, 212, 152}, {240, 200, 112}, {216, 144, 168}};
 static const char *const WAVE_NAME[W_N] = {"SAW", "SQUARE", "TRIANGLE", "SINE", "FM", "METAL"};
-static const char *const MODE_NAME[M_N] = {"POLY", "ROUND ROBIN", "UNISON", "RANDOM"};
+static const char *const MODE_NAME[M_N] = {"SINGLE", "ROUND ROBIN", "UNISON", "RANDOM"};   /* (SINGLE: M_POLY, the multitimbral one) */
+static const uint8_t MODE_ORDER[M_N] = {M_RR, M_UNISON, M_POLY, M_RANDOM};                 /* as ARP's page turns through them */
 /* the arpeggiator's styles (the engine: further down, with the keys) */
 enum { AR_OFF, AR_UP, AR_DOWN, AR_UPDOWN, AR_RANDOM, AR_PLAYED, AR_CLIMB, AR_CHORD, AR_N };
 static const char *const ARP_NAME[AR_N] = {"ARP OFF", "ARP UP", "ARP DOWN", "ARP UP-DOWN", "ARP RANDOM", "ARP AS PLAYED", "ARP CLIMB", "ARP CHORD"};
@@ -1147,6 +1147,93 @@ static void fx_apply(void)                      /* the working copy's effects, t
     fx_g = v > 30500u ? 30500u : v;
     fx_damp = 3000u + cur.rev_damp * 200u;
 }
+/* RANDOM (GLO) works on what you are looking at. On PLAY: five new sounds. On a synth's page: that page's dials, for
+ * that synth (GLO held: the whole synth). On a page of MAIN: that effect. The sequencer's page: new notes (sq_random);
+ * ARP's page: a new key. The ranges are poly5.html's; noise more often, it is what POLY5 is about. */
+static void rand_mpage(uint32_t pg)             /* a page of MAIN: its effect, switched on so that you hear it */
+{
+    switch (pg) {
+    case MP_SAT: cur.drive = (uint8_t)(15u + rnd(60)); cur.drv_type = (uint8_t)rnd(3); cur.fx_off &= (uint8_t)~1u; break;
+    case MP_FILTER: {
+        int32_t d = 15 + (int32_t)rnd(50);
+        cur.dj = (uint8_t)(int8_t)(rnd(2) ? d : -d); cur.dj_reso = (uint8_t)rnd(70); cur.fx_off &= (uint8_t)~2u;
+        break;
+    }
+    case MP_LENGTH: len_off = (int32_t)rnd(71) * 2 - 70; len_stop_ms = 0; break;
+    case MP_MOD: cur.ch_type = (uint8_t)(1u + rnd(3)); cur.ch_rate = (uint8_t)(10u + rnd(70)); cur.ch_depth = (uint8_t)(20u + rnd(70)); cur.ch_mix = (uint8_t)(30u + rnd(55)); break;
+    case MP_DELAY: cur.del_all = (uint8_t)(10u + rnd(50)); cur.del_time = (uint8_t)rnd(58); cur.del_fb = (uint8_t)(10u + rnd(60)); cur.fx_off &= (uint8_t)~4u; break;
+    case MP_REVERB: cur.rev_all = (uint8_t)(10u + rnd(60)); cur.rev_size = (uint8_t)rnd(101); cur.rev_damp = (uint8_t)rnd(101); cur.fx_off &= (uint8_t)~8u; break;
+    case MP_BITS: cur.lofi_bits = (uint8_t)(20u + rnd(70)); cur.lofi_rate = (uint8_t)rnd(80); cur.lofi_mix = (uint8_t)(30u + rnd(70)); cur.fx_off &= (uint8_t)~16u; break;
+    case MP_LOFI:                               /* the tape: wow and flutter always; a failing one now and then */
+        cur.tp_wow = (uint8_t)(20u + rnd(70)); cur.tp_flut = (uint8_t)(10u + rnd(70)); cur.tp_age = (uint8_t)rnd(70);
+        cur.tp_fail = (uint8_t)(rnd(100) < 30u ? 5u + rnd(40) : 0u);
+        break;
+    case MP_MASTER: cur.comp = (uint8_t)(20u + rnd(60)); cur.cmp_spd = (uint8_t)rnd(101); cur.cmp_gain = (uint8_t)rnd(50); cur.fx_off &= (uint8_t)~32u; break;
+    default: break;
+    }
+    fx_apply();
+}
+static void rand_page(uint32_t c, uint32_t pg, int whole)   /* a synth's page: its dials. whole: as a part of a new sound
+                                                             * (then much stays off more often than not; by itself the page's thing is on) */
+{
+    static const int8_t OCT[5] = {-1, 0, 0, 0, 1};
+    switch (pg) {
+    case PG_WAVE:
+        chan[c].wave = (uint8_t)rnd(W_N);
+        chan[c].octave = OCT[rnd(5)];
+        if (chan[c].octave < 0 && (chan[c].wave == W_TRI || chan[c].wave == W_SINE)) chan[c].octave = 0;   /* a low sine is lost on small speakers */
+        chan[c].tone = (uint8_t)rnd(101);
+        chan[c].detune = (uint8_t)(rnd(100) < 30u ? 5u + rnd(35) : 0u);
+        break;
+    case PG_AMP:
+        chan[c].attack = (uint8_t)(rnd(100) < 75u ? 0u : rnd(15));   /* mostly percussive */
+        chan[c].release = (uint8_t)(10u + rnd(55));
+        chan[c].decay = (uint8_t)(rnd(100) < 45u ? 15u + rnd(55) : 0u);      /* nearly half die by themselves */
+        if (!whole && chan[c].decay) chan[c].sus = (uint8_t)rnd(70);
+        break;
+    case PG_FENV:
+        chan[c].env_filt = (uint8_t)(20u + rnd(60));          /* a filter snap on every note */
+        chan[c].env_rate = (uint8_t)(rnd(100) < 60u ? 0u : rnd(101));   /* mostly Poly5's own shape */
+        chan[c].drop = (uint8_t)(rnd(100) < 35u ? 10u + rnd(70) : 0u);       /* a third of them punch or fall */
+        break;
+    case PG_FILTER: {
+        uint32_t ty = whole || rnd(100) < 60u ? 0u : 1u + rnd(2);   /* (a new sound: a lowpass) */
+        chan[c].cutoff = (uint8_t)(45u + rnd(52));           /* (Poly5: from 25, which can mute a note) */
+        chan[c].reso = (uint8_t)rnd(18);
+        chan[c].lfo_bits = (uint8_t)((chan[c].lfo_bits & ~3u) | ty);
+        break;
+    }
+    case PG_LFO:
+        chan[c].lfo_depth = (uint8_t)(!whole || rnd(100) < 25u ? 20u + rnd(60) : 0u);
+        chan[c].lfo_rate = (uint8_t)rnd(101);
+        chan[c].lfo_bits = (uint8_t)((chan[c].lfo_bits & 3u) | rnd(4) << 2 | (rnd(100) < 40u ? 128u : 0u));   /* any shape; often in time */
+        break;
+    case PG_NOISE:
+        chan[c].noise = (uint8_t)(!whole || rnd(100) < 50u ? 10u + rnd(60) : 0u);
+        chan[c].nz_depth = (uint8_t)(rnd(100) < (whole ? 15u : 50u) ? 10u + rnd(50) : 0u);
+        chan[c].nz_rate = (uint8_t)rnd(101);
+        break;
+    case PG_DRIVE: chan[c].sat = (uint8_t)(!whole || rnd(100) < 25u ? 15u + rnd(60) : 0u); break;      /* a quarter of them: driven */
+    case PG_MOD: if (!whole) rand_mpage(MP_MOD); break;   /* (the patch's: the same for all five) */
+    case PG_DELAY:
+        chan[c].dly = (uint8_t)(!whole ? 10u + rnd(60) : rnd(100) < 40u ? rnd(70) : 0u);
+        if (!whole) { cur.del_time = (uint8_t)rnd(58); cur.del_fb = (uint8_t)(10u + rnd(60)); fx_apply(); }
+        break;
+    case PG_REVERB:
+        chan[c].rev = (uint8_t)(whole ? rnd(55) : 5u + rnd(65));
+        if (!whole) { cur.rev_size = (uint8_t)rnd(101); cur.rev_damp = (uint8_t)rnd(101); fx_apply(); }
+        break;
+    default: break;
+    }
+}
+static void randomize(uint32_t mask)            /* a new sound for the synths in mask */
+{
+    uint32_t c, pg;
+    for (c = 0; c < NCH; c++)
+        if (mask >> c & 1u)
+            for (pg = 0; pg < NPAGE; pg++) rand_page(c, pg, 1);
+}
+
 static void patch_load(uint32_t i)
 {
     const preset_t *p = patch_ptr(i);
@@ -1160,6 +1247,7 @@ static void patch_load(uint32_t i)
     fx_apply();
     mode = p->mode < M_N ? p->mode : M_RR;
     arp_set(p->arp);
+    key_root = (p->key & 15u) % 12u; key_scale = p->key >> 4 < SC_N ? p->key >> 4 : SC_OFF;
     len_off = 0;                                 /* LENGTH: as the patch */
     rr_idx = 0; rand_next = NCH; last_mask = 0;
     patch_i = i;
@@ -1177,6 +1265,7 @@ static int patch_store(uint32_t u, const char *name)   /* the working copy into 
     for (c = 0; c < NCH; c++) cur.ch[c] = chan[c];
     cur.mode = (uint8_t)mode;
     cur.arp = (uint8_t)arp;
+    cur.key = (uint8_t)(key_scale << 4 | key_root);
     for (c = 0; c < sizeof cur.name - 1u && name[c]; c++) cur.name[c] = name[c];
     for (; c < sizeof cur.name; c++) cur.name[c] = 0;
     s_put(cur_name, cur.name);
@@ -2126,6 +2215,54 @@ foot:
     cv_blit(0, MAIN_Y);
 }
 
+/* ARP's page: how the notes are played. Under the four knobs: the KEY (its root), the SCALE (OFF: every note as
+ * played), the PLAY mode, the ARP (OFF, then its styles). Below: two octaves of keys: the notes of the key lit, its
+ * root in amber, a note that sounds in its synth's colour. */
+static uint32_t kp_open;
+static const char *const MODE_DIAL[M_N] = {"SINGLE", "ROBIN", "UNISON", "RANDOM"};
+static const char *const ARP_DIAL[AR_N] = {"OFF", "UP", "DOWN", "UP-DN", "RANDOM", "PLAYED", "CLIMB", "CHORD"};
+static char *key_text(char *p)                  /* C MINOR */
+{
+    p = s_put(p, NOTE_NAME[key_root % 12u]);
+    *p++ = ' ';
+    return s_put(p, SCALE_NAME[key_scale % SC_N]);
+}
+static void draw_keypage(uint32_t t)
+{
+    static const uint8_t WHITE[7] = {0, 2, 4, 5, 7, 9, 11}, BLACK[5] = {1, 3, 6, 8, 10}, BX[5] = {0, 1, 3, 4, 5};
+    const int32_t X0 = 8, Y0 = 64, WW = 16, WH = 78, BW = 10, BH = 46;
+    const uint16_t lit = RGB(44, 100, 210);       /* in key: a deep blue, darker than any synth's colour; the root: white */
+    uint8_t snd[12];
+    uint32_t i, mi = 0;
+    char s[32];
+    (void)t;
+    for (i = 0; i < 12u; i++) snd[i] = 0;
+    for (i = 0; i < 128u; i++) snd[i % 12u] |= note_mask[i];
+    for (i = 0; i < M_N; i++) if (MODE_ORDER[i] == mode) mi = i;
+    cv_begin(240, MAIN_H, C_BLACK);
+    dial(30, 21, (int32_t)(key_root % 12u) + 1, 12, shade(0, 255), "KEY", NOTE_NAME[key_root % 12u]);
+    dial(90, 21, (int32_t)key_scale, (int32_t)SC_N - 1, shade(1, 255), "SCALE", SCALE_DIAL[key_scale % SC_N]);
+    dial(150, 21, (int32_t)mi + 1, (int32_t)M_N, shade(2, 255), "PLAY", MODE_DIAL[mode % M_N]);
+    dial(210, 21, (int32_t)arp, (int32_t)AR_N - 1, shade(3, 255), "ARP", ARP_DIAL[arp % AR_N]);
+    for (i = 0; i < 26u; i++) {                 /* the white keys, then the black ones over them */
+        int black = i >= 14u;
+        uint32_t k = black ? i - 14u : i, pc = black ? BLACK[k % 5u] : WHITE[k % 7u], c;
+        int32_t x = black ? X0 + ((int32_t)(k / 5u) * 7 + BX[k % 5u] + 1) * WW - BW / 2 : X0 + (int32_t)k * WW;
+        int32_t w = black ? BW : WW - 1, h = black ? BH : WH;
+        int in = key_scale && key_has(pc), root = key_scale && pc == key_root % 12u;
+        if (black) cv_rect(x - 1, Y0, w + 2, h + 1, C_BLACK);
+        for (c = 0; c < NCH && !(snd[pc] >> c & 1u); c++) {}
+        if (c < NCH) cv_rect(x, Y0, w, h, shade(c, 255));
+        else if (root) cv_rect(x, Y0, w, h, C_SILK);
+        else if (in) cv_rect(x, Y0, w, h, lit);
+        else cv_frame(x, Y0, w, h, 1, key_scale ? C_SLOT : C_GREY);
+    }
+    cv_text(2, 153, &FONT_S, "KEY", C_AMBER);
+    if (key_scale) key_text(s); else s_put(s, "EVERY NOTE AS PLAYED");
+    cv_text(238 - text_w(&FONT_S, s), 153, &FONT_S, s, key_scale ? C_SILK : C_GREY);
+    cv_blit(0, MAIN_Y);
+}
+
 /* the save page (SAVE): the 32 slots; what to do; the name */
 enum { A_SAVE, A_LOAD, A_ERASE, A_N };
 static const char *const ACT_NAME[A_N] = {"SAVE", "LOAD", "ERASE"};
@@ -2261,8 +2398,8 @@ static void draw_text(uint32_t hold, uint32_t first)   /* POLY5 left, the mode r
         for (j = 0; j < SQ_NN; j++)
             if (sq.note[sq_cur][j]) {
                 *p++ = ' '; if (!j) *p++ = ' ';
-                p = s_put(p, NOTE_NAME[sq.note[sq_cur][j] % 12u]);
-                p = s_num(p, (int32_t)sq.note[sq_cur][j] / 12 - 1);
+                p = s_put(p, NOTE_NAME[key_fit(sq.note[sq_cur][j]) % 12u]);   /* (as it sounds: in key) */
+                p = s_num(p, (int32_t)key_fit(sq.note[sq_cur][j]) / 12 - 1);
             }
         if (!sq_top(sq_cur)) s_put(p, "  -");
         draw_text_box(0, 200, 240, &FONT_S, s, sq_rec ? red : C_SILK, 1);
@@ -2283,8 +2420,9 @@ static void draw_text(uint32_t hold, uint32_t first)   /* POLY5 left, the mode r
         draw_text_box(90, 2, 150, &FONT_S, s, shade(first, 255), 2);
         draw_text_box(0, 200, 240, &FONT_S, chan[first].enabled == E_ON ? "ON" : chan[first].enabled == E_OFF ? "SILENT: A REST IN THE CYCLE" : "SKIP: NOT IN THE CYCLE", chan[first].enabled == E_ON ? C_GREY : C_AMBER, 1);
     } else {
-        if (arp) {                              /* ARP UP  RR */
-            static const char *const MSHORT[M_N] = {"POLY", "RR", "UNISON", "RANDOM"};
+        if (kp_open) draw_text_box(70, 2, 170, &FONT_S, "KEY  PLAY  ARP", C_AMBER, 2);
+        else if (arp) {                         /* ARP UP  RR */
+            static const char *const MSHORT[M_N] = {"SINGLE", "RR", "UNISON", "RANDOM"};
             char *q = s_put(s, ARP_NAME[arp]);
             q = s_put(q, " / ");
             s_put(q, MSHORT[mode]);
@@ -2303,7 +2441,12 @@ static void draw_text(uint32_t hold, uint32_t first)   /* POLY5 left, the mode r
         s_num(q, len_off < 0 ? -len_off : len_off);
         draw_text_box(0, 220, 240, &FONT_S, t2, RGB(150, 100, 30), 1);
     }
-    else draw_text_box(0, 220, 240, &FONT_S, hold ? "ALG PAGE  GLO NEW  HOME BACK" : "", C_GREY, 1);
+    else if (!hold && key_scale && !kp_open) {  /* the key, when there is one */
+        char t2[32];
+        key_text(s_put(t2, "KEY "));
+        draw_text_box(0, 220, 240, &FONT_S, t2, C_GREY, 1);
+    }
+    else draw_text_box(0, 220, 240, &FONT_S, hold ? "ALG PAGE  GLO NEW  HOME BACK" : kp_open ? "GLO NEW KEY  HOME BACK" : "", C_GREY, 1);
 }
 
 /* ---- the sequencer, as the FM-1's other firmwares have it (SEQ: its page; PLAY; REC stopped: step by step, REC
@@ -2339,7 +2482,7 @@ static void sq_fire(void)                        /* the step at sq_pos sounds; o
     sq_notes_due();
     for (i = 0; i < SQ_NN; i++)
         if (sq.note[sq_pos][i]) {
-            uint32_t n = sq.note[sq_pos][i], m, slot = 12;
+            uint32_t n = key_fit(sq.note[sq_pos][i]), m, slot = 12;   /* (in key, if there is one: another key, another tune) */
             for (j = 0; j < 12u; j++) {          /* the same note still held: let go first, so it strikes again */
                 if (sq_snd[j].note == n) { route_off(n); sq_snd[j].note = 0; }
                 if (!sq_snd[j].note && slot == 12u) slot = j;
@@ -2439,6 +2582,23 @@ static void sq_key(uint32_t note, int down)      /* a key, while REC is on */
     sq_gen++;
 }
 
+static void sq_random(void)                      /* RANDOM on its page: a new pitch for every step that has a note (the rests stay: the
+                                                  * rhythm is kept; an empty sequence: every step), two octaves from the key's root, in key */
+{
+    uint32_t st, any = 0, last = 0, len = sq.len ? sq.len : 1u, base = 48u + key_root % 12u;
+    for (st = 0; st < len; st++) if (sq_top(st)) any = 1;
+    for (st = 0; st < len; st++) {
+        uint32_t n;
+        if (any && !sq_top(st)) continue;
+        n = key_fit(base + rnd(25));
+        if (n == last) n = key_fit(base + rnd(25));   /* (seldom the same twice) */
+        sq_step_clear(st);
+        sq.note[st][0] = (uint8_t)n; sq_who[st] = 255;
+        last = n;
+    }
+    sq_gen++;
+}
+
 /* its page: the steps as glass bars on a floor, as high as their note; each in the colour of the synth that played
  * it last (a rest: its outline only), bursting when it sounds; the cursor; under them the four knobs */
 static void draw_seq(uint32_t t)
@@ -2501,8 +2661,8 @@ static void draw_seq(uint32_t t)
 }
 
 /* ---- the arpeggiator: the notes held (keys, MIDI) are played one after the other, a step of the sequencer's
- * tempo each, and every one goes through the play mode: round robin, random, unison, poly. So an arpeggio up
- * through a chord walks through the five synths as well. ARP tapped: the style; ARP held: the play mode. */
+ * tempo each, and every one goes through the play mode: round robin, random, unison, single. So an arpeggio up
+ * through a chord walks through the five synths as well. ARP: its page; KNOB 4 there: off, and the styles. */
 #define ARP_MAX 12u
 static uint32_t arp_n, arp_pos, arp_next_q8, arp_last = 255, arp_hit_ms;
 static uint8_t arp_note[ARP_MAX], arp_vel[ARP_MAX];   /* as they were played */
@@ -2587,12 +2747,28 @@ static void arp_tick(void)                       /* with sq_tick: often */
     }
     arp_pos++;
 }
-/* a note from the keys or from MIDI: to the arpeggiator when it is on, else it sounds */
-static void note_in(uint32_t note, uint32_t vel, int down, int from_keys, uint32_t mc)
+/* a note from the keys or from MIDI: moved into the key (if there is one); to the arpeggiator when it is on, else it
+ * sounds. Two keys may become the same note: it is let go when the last of them is. A key let go ends the note it
+ * became when it was pressed, whatever the key is by then. -> the note it became */
+static uint8_t q_map[2][128], q_cnt[128];       /* what each note played became, + 1 (0: not held); how many hold a note */
+static uint32_t note_in(uint32_t note, uint32_t vel, int down, int from_keys, uint32_t mc)
 {
-    if (arp_takes() || (!down && arp)) arp_key(note, vel, down && arp_takes());
-    if (arp_takes()) return;
-    if (down) route_on(note, vel, from_keys, mc); else route_off(note);
+    uint8_t *m = &q_map[from_keys ? 1 : 0][note & 127u];
+    uint32_t q = note & 127u;
+    if (down) {
+        if (*m) note_in(note, 0, 0, from_keys, mc);   /* (struck again without being let go) */
+        q = key_fit(q);
+        *m = (uint8_t)(q + 1u);
+        if (q_cnt[q] < 255u) q_cnt[q]++;
+    } else if (*m) {
+        q = *m - 1u; *m = 0;
+        if (q_cnt[q]) q_cnt[q]--;
+        if (q_cnt[q]) return q;                  /* (another key still holds it) */
+    }
+    if (arp_takes() || (!down && arp)) arp_key(q, vel, down && arp_takes());
+    if (arp_takes()) return q;
+    if (down) route_on(q, vel, from_keys, mc); else route_off(q);
+    return q;
 }
 
 /* ---- MIDI and the keys: from the main loop, and from app_idle while the screen draws (a frame takes some ms, and
@@ -2615,15 +2791,16 @@ static void keys_in(void)
         }
         if (up >> k & 1u && !k_held[k]) continue;   /* (a letter's key let go) */
         if (down >> k & 1u) {
+            uint32_t q;
             k_held[k] = (uint8_t)(base + k);
-            note_in(k_held[k], 127, 1, 1, 0);
-            sq_key(k_held[k], 1);
-            outq[outq_w % 32u][0] = 0x90; outq[outq_w++ % 32u][1] = k_held[k];
+            q = note_in(k_held[k], 127, 1, 1, 0);   /* (the sequencer and the MIDI out get it in key, as it sounds) */
+            sq_key(q, 1);
+            outq[outq_w % 32u][0] = 0x90; outq[outq_w++ % 32u][1] = (uint8_t)q;
         }
         if (up >> k & 1u) {
-            note_in(k_held[k], 0, 0, 1, 0);
-            sq_key(k_held[k], 0);
-            outq[outq_w % 32u][0] = 0x80; outq[outq_w++ % 32u][1] = k_held[k];
+            uint32_t q = note_in(k_held[k], 0, 0, 1, 0);
+            sq_key(q, 0);
+            outq[outq_w % 32u][0] = 0x80; outq[outq_w++ % 32u][1] = (uint8_t)q;
         }
     }
 }
@@ -2659,14 +2836,18 @@ static void app_idle(void)
 
 /* ---- the panel
  * MAIN (no synth button held): the five synths
- *   keys         play: each note to the next synth (ROUND ROBIN), to all (UNISON), to the focused one (POLY)
- *   SELECT       a cursor on the synths (it goes by itself after 1.5 s); in POLY: the synth the keys play
+ *   keys         play: each note to the next synth (ROUND ROBIN), to all (UNISON), to the focused one (SINGLE)
+ *   SELECT       a cursor on the synths (it goes by itself after 1.5 s); in SINGLE: the synth the keys play
  *   ALGORITHM    with SELECT's cursor showing: that synth ON, SILENT (a rest in the cycle) or SKIP (not in it);
  *                while the delay has the screen: its time; while the reverb has it: the room's size
- *   GLO          RANDOM: five new sounds
+ *   GLO          RANDOM, for what you are looking at: PLAY: five new sounds; a page of MAIN: that effect; the
+ *                sequencer's page: new notes for its steps (in key); ARP's page: a new key
  *   KNOB 1-4     everything: the DJ filter (left lowpass, right highpass), its resonance, delay, reverb;
  *                the screen shows the one you turn
- *   ARP          the play mode: ROUND ROBIN -> RANDOM (each note jumps to a random synth) -> UNISON -> POLY
+ *   ARP          its page: how the notes are played. KNOB 1: the KEY's root; KNOB 2: the SCALE (OFF, major, minor,
+ *                harmonic minor, the modes, pentatonics, blues): with one, whatever you play is moved into the key;
+ *                KNOB 3: the PLAY mode: ROUND ROBIN, UNISON, SINGLE, RANDOM (each note jumps to a random synth);
+ *                KNOB 4: the ARPeggiator: OFF, then its styles. ARP again, or HOME: back
  *   SEQ          the sequencer's page (KNOB 1-4: tempo, step length, swing, length; SELECT: a step; ALGORITHM: its note)
  *   PLAY         the sequence starts / stops. REC: stopped: step by step (a note or chord, let go: the next step);
  *                playing: what you play goes onto the steps; held 1.2 s: the sequence is cleared
@@ -2676,7 +2857,7 @@ static void app_idle(void)
  *                SAVE again does it (so SAVE, SAVE keeps what you hear); HOME: back
  * A SYNTH'S PAGE (press FX / SEL / ENV / LFO / EDIT = synth 1..5; it stays; the same button again: back to MAIN):
  *   keys         play this synth only
- *   GLO          RANDOM: a new sound for this synth only
+ *   GLO          RANDOM: the page you are on, for this synth; held: a new sound for this synth, all of it
  *   ALGORITHM    its pages, round and round (as MAIN's)
  *   PRESETS      its NOISE, on every page
  *   SELECT       its wave
@@ -2746,7 +2927,7 @@ static void app_main(void)
 #ifdef DINGHY_WEB                               /* (the browser: one pass of the loop a call, so its state is kept) */
     static struct { uint8_t patch; int8_t oct; uint8_t rev, spare; } set = {0, 0, 3, 0};
     static uint32_t k, c, rel, b, row = 0, rnd_ms = 0, set_ms = 0, set_dirty = 0;
-    static uint32_t ui = 1, ui_drawn = 0, page_drawn = 99, frame_ms = 0, sel = 0, sel_ms = 0, rec_ms = 0, arp_ms = 0, sq_gen_seen = 0, sq_cur_seen = 0;
+    static uint32_t ui = 1, ui_drawn = 0, page_drawn = 99, frame_ms = 0, sel = 0, sel_ms = 0, rec_ms = 0, glo_ms = 0, sq_gen_seen = 0, sq_cur_seen = 0;
     static int32_t e;
     static int started;
     if (started) goto web_step;
@@ -2754,7 +2935,7 @@ static void app_main(void)
 #else
     struct { uint8_t patch; int8_t oct; uint8_t rev, spare; } set = {0, 0, 3, 0};   /* rev: older settings are not loaded: the factory's start */
     uint32_t k, c, rel, b, row = 0, rnd_ms = 0, set_ms = 0, set_dirty = 0;
-    uint32_t ui = 1, ui_drawn = 0, page_drawn = 99, frame_ms = 0, sel = 0, sel_ms = 0, rec_ms = 0, arp_ms = 0, sq_gen_seen = 0, sq_cur_seen = 0;
+    uint32_t ui = 1, ui_drawn = 0, page_drawn = 99, frame_ms = 0, sel = 0, sel_ms = 0, rec_ms = 0, glo_ms = 0, sq_gen_seen = 0, sq_cur_seen = 0;
     int32_t e;
 #endif
 
@@ -2847,10 +3028,12 @@ web_step: ;
             if (b & (1u << SYNTH_BTN[c])) {
                 if (solo == c && !sv_open) solo = NCH;
                 else { solo = c; focus = c; }
-                sv_open = 0; sq_open = 0;
+                sv_open = 0; sq_open = 0; kp_open = 0;
                 ui++;
             }
+        if (b & (1u << BTN_ARP)) { kp_open = !kp_open; sv_open = 0; sq_open = 0; solo = NCH; ui++; }   /* ARP: its page: key, play mode, arpeggiator */
         if (b & (1u << BTN_SAVE)) {
+            kp_open = 0;
             if (!sv_open) {                     /* the save page: at this patch's slot, or the first free one */
                 sv_open = 1; solo = NCH; sv_act = A_SAVE; sv_confirm = 0; sq_open = 0;
                 if (patch_i >= NFACTORY) {
@@ -2893,7 +3076,7 @@ web_step: ;
         if (solo < NCH) { hold = 1u << solo; first = solo; }
 
         /* the sequencer: SEQ its page; PLAY; REC (tapped: on / off; held: clear) */
-        if (b & (1u << BTN_SEQ)) { sq_open = !sq_open; sv_open = 0; solo = NCH; hold = 0; first = NCH; ui++; }
+        if (b & (1u << BTN_SEQ)) { sq_open = !sq_open; sv_open = 0; kp_open = 0; solo = NCH; hold = 0; first = NCH; ui++; }
         if (b & (1u << BTN_PLAY) && !hold) { if (sq_play) sq_stop(); else sq_start(); ui++; }
         if (b & (1u << BTN_REC)) { rec_ms = fm1_ms | 1u; }
         if (rec_ms && (fm1_in.buttons & (1u << BTN_REC)) && fm1_ms - rec_ms > 1200u) {
@@ -2905,7 +3088,7 @@ web_step: ;
         if (rel & (1u << BTN_REC) && rec_ms) {
             rec_ms = 0;
             sq_rec = !sq_rec; sq_chord = 0;
-            if (sq_rec && !sq_play) { sq_open = 1; sv_open = 0; solo = NCH; hold = 0; first = NCH; }   /* step by step: on its page */
+            if (sq_rec && !sq_play) { sq_open = 1; sv_open = 0; kp_open = 0; solo = NCH; hold = 0; first = NCH; }   /* step by step: on its page */
             ui++;
         }
         if (sq_open && !sv_open && !hold) {     /* its page's knobs */
@@ -2922,17 +3105,44 @@ web_step: ;
             }
             if ((d = fm1_enc_take(ENC_SELECT)) != 0) { v = (int32_t)sq_cur + d; sq_cur = (uint32_t)(v < 0 ? 0 : v >= (int32_t)sq.len ? (int32_t)sq.len - 1 : v); ui++; }
             if ((d = fm1_enc_take(ENC_ALGORITHM)) != 0) {   /* the step's note: up and down; under the lowest: no note */
-                if (!sq_top(sq_cur)) { if (d > 0) sq.note[sq_cur][0] = (uint8_t)(59 + d); }   /* (an empty step: a C4 to start from) */
-                else {
+                if (!sq_top(sq_cur)) { if (d > 0) sq.note[sq_cur][0] = (uint8_t)key_step(59, d); }   /* (an empty step: a C4 to start from) */
+                else {                          /* (with a key: from note to note of it) */
                     uint32_t j, low = 255;
                     for (j = 0; j < SQ_NN; j++) if (sq.note[sq_cur][j] && sq.note[sq_cur][j] < low) low = sq.note[sq_cur][j];
-                    if ((int32_t)low + d < 24) sq_step_clear(sq_cur);
+                    if ((int32_t)key_step(low, d) < 24) sq_step_clear(sq_cur);
                     else for (j = 0; j < SQ_NN; j++)
-                        if (sq.note[sq_cur][j]) { v = (int32_t)sq.note[sq_cur][j] + d; sq.note[sq_cur][j] = (uint8_t)(v > 108 ? 108 : v); }
+                        if (sq.note[sq_cur][j]) { v = (int32_t)key_step(sq.note[sq_cur][j], d); if (v <= 108) sq.note[sq_cur][j] = (uint8_t)v; }
                 }
                 sq_dirty = 1; ui++;
             }
             if (sq_dirty) { dirty = 1; sq_dirty = 0; }   /* (the sequence is the patch's: SAVE keeps it) */
+        }
+
+        if (kp_open) {                          /* ARP's page: the key, the scale, the play mode, the arpeggiator */
+            int32_t d, v;
+            if (b & (1u << BTN_HOME)) { kp_open = 0; ui++; }
+            if ((d = fm1_enc_take(ENC_KNOB1)) != 0) { key_root = (uint32_t)(((int32_t)key_root + d) % 12 + 12) % 12u; dirty = 1; ui++; }   /* round and round */
+            if ((d = fm1_enc_take(ENC_KNOB2)) != 0) {
+                v = (int32_t)key_scale + d; key_scale = (uint32_t)(v < 0 ? 0 : v > (int32_t)SC_N - 1 ? (int32_t)SC_N - 1 : v);
+                dirty = 1; ui++;
+            }
+            if ((d = fm1_enc_take(ENC_KNOB3)) != 0) {
+                for (v = 0; v < (int32_t)M_N - 1 && MODE_ORDER[v] != mode; v++) {}
+                v += d; v = v < 0 ? 0 : v > (int32_t)M_N - 1 ? (int32_t)M_N - 1 : v;
+                if (MODE_ORDER[v] != mode) {
+                    all_off();
+                    mode = MODE_ORDER[v];
+                    rr_idx = 0; rand_next = NCH;
+                    dirty = 1;
+                }
+                ui++;
+            }
+            if ((d = fm1_enc_take(ENC_KNOB4)) != 0) {
+                v = (int32_t)arp + d; v = v < 0 ? 0 : v > (int32_t)AR_N - 1 ? (int32_t)AR_N - 1 : v;
+                if ((uint32_t)v != arp) { arp_set((uint32_t)v); dirty = 1; }
+                ui++;
+            }
+            (void)fm1_enc_take(ENC_ALGORITHM); (void)fm1_enc_take(ENC_SELECT);
         }
 
         if (sv_open) {                          /* the save page's knobs */
@@ -2979,9 +3189,34 @@ web_step: ;
                 }
                 ui++;
             }
-            if (b & (1u << BTN_GLO)) {          /* RANDOM: new sounds */
-                randomize(hold ? hold : ALL);
-                say(hold ? "NEW SOUND" : "NEW SOUNDS", 0, 0);
+            if (b & (1u << BTN_GLO)) {          /* RANDOM: what you are looking at */
+                if (hold) {                     /* a synth's page: its dials (held on: the whole synth) */
+                    rand_page(first, row % NPAGE, 0);
+                    say("NEW ", PAGE_NAME[row % NPAGE], 0);
+                    glo_ms = fm1_ms | 1u;
+                } else if (kp_open) {           /* a key */
+                    char t2[28];
+                    key_root = rnd(12); key_scale = 1u + rnd(SC_N - 1u);
+                    key_text(t2);
+                    say(t2, 0, 0);
+                } else if (sq_open) {           /* the sequence's notes */
+                    sq_random();
+                    say(key_scale ? "NEW NOTES, IN KEY" : "NEW NOTES", 0, 0);
+                } else if (mpage) {             /* an effect */
+                    rand_mpage(mpage);
+                    say("NEW ", MPAGE_NAME[mpage % NMPAGE], 0);
+                } else {                        /* PLAY: five new sounds */
+                    randomize(ALL);
+                    say("NEW SOUNDS", 0, 0);
+                }
+                rnd_ms = fm1_ms | 1u;
+                dirty = 1; ui++;
+            }
+            if (!(fm1_in.buttons & (1u << BTN_GLO)) || !hold) glo_ms = 0;
+            if (glo_ms && fm1_ms - glo_ms > 600u) {   /* still held: all of this synth */
+                glo_ms = 0;
+                randomize(hold);
+                say("NEW SOUND", 0, 0);
                 rnd_ms = fm1_ms | 1u;
                 dirty = 1; ui++;
             }
@@ -2991,22 +3226,7 @@ web_step: ;
                 dirty = 1; ui++;
             }
             if (b & (1u << BTN_HOME) && hold) { solo = NCH; ui++; }   /* a synth's page: back to MAIN */
-            else if (b & (1u << BTN_HOME) && !sq_open && mpage) { mpage = 0; ui++; }   /* a page of MAIN: back to PLAY */
-            if (b & (1u << BTN_ARP) && !hold) arp_ms = fm1_ms | 1u;
-            if (arp_ms && (fm1_in.buttons & (1u << BTN_ARP)) && fm1_ms - arp_ms > 500u) {   /* ARP held: the play mode */
-                arp_ms = 0;
-                all_off();
-                mode = mode == M_RR ? M_RANDOM : mode == M_RANDOM ? M_UNISON : mode == M_UNISON ? M_POLY : M_RR;
-                rr_idx = 0; rand_next = NCH;
-                say(MODE_NAME[mode], 0, 0);
-                dirty = 1; ui++;
-            }
-            if (rel & (1u << BTN_ARP) && arp_ms) {   /* ARP tapped: the arpeggiator's style */
-                arp_ms = 0;
-                arp_set((arp + 1u) % AR_N);
-                say(ARP_NAME[arp], 0, 0);
-                dirty = 1; ui++;
-            }
+            else if (b & (1u << BTN_HOME) && !sq_open && !kp_open && mpage) { mpage = 0; ui++; }   /* a page of MAIN: back to PLAY */
             if (sel_ms && (hold || (int32_t)(fm1_ms - sel_ms) > 1500)) { sel_ms = 0; ui++; }   /* the cursor goes by itself */
             if ((e = fm1_enc_take(ENC_ALGORITHM)) != 0) {
                 if (!hold && sel_ms) {          /* under the cursor: ON, OFF (a rest in the cycle), SKIP (not in it) */
@@ -3082,7 +3302,7 @@ web_step: ;
             if (dbg_full == 1u) {
                 const uint8_t *a = (const uint8_t *)&cur, *b2 = (const uint8_t *)&sq;
                 for (c = 0; c < NCH; c++) cur.ch[c] = chan[c];
-                cur.mode = (uint8_t)mode; cur.arp = (uint8_t)arp;
+                cur.mode = (uint8_t)mode; cur.arp = (uint8_t)arp; cur.key = (uint8_t)(key_scale << 4 | key_root);
                 for (k = 0; k < sizeof(preset_t); k++) full[k] = a[k];
                 for (k = 0; k < sizeof(seq_t); k++) full[sizeof(preset_t) + k] = b2[k];
                 midi_send(0xBFu, 117, sizeof(preset_t)); midi_send(0xBFu, 116, sizeof(seq_t));
@@ -3139,7 +3359,7 @@ web_step: ;
         fm1_led_key(BTN_OCT_DOWN, hold ? chan[first].octave < 0 : k_oct < 0);
         fm1_led_key(BTN_OCT_UP, hold ? chan[first].octave > 0 : k_oct > 0);
         fm1_led_key(BTN_HOME, 0);
-        fm1_led_key(BTN_ARP, arp && !(arp_n && arp_hit_ms && fm1_ms - arp_hit_ms < 60u));   /* on: lit, a blink a step */
+        fm1_led_key(BTN_ARP, kp_open ? (fm1_ms >> 8 & 3u) != 0u : arp && !(arp_n && arp_hit_ms && fm1_ms - arp_hit_ms < 60u));   /* its page: blinks; on: lit, a blink a step */
         fm1_led_key(BTN_SEQ, sq_open);
         fm1_led_key(BTN_PLAY, hold ? chan[first].enabled == E_ON : sq_play && sq_beat_ms && fm1_ms - sq_beat_ms < 70u);   /* on the beat */
         fm1_led_key_glow(BTN_PLAY, !hold && sq_play);
@@ -3164,8 +3384,8 @@ web_step: ;
         }
 
         /* a frame: when something changed, and 30 times a second (the shapes turn) */
-        if (take_ms && (sv_open || hold || (int32_t)(fm1_ms - take_ms) > (take == T_DELAY ? 4000 : 2500))) { take_ms = 0; ui++; }
-        page = sv_open ? 10u : hold ? 1u + first : sq_open ? 30u : mpage ? 40u + mpage : take_ms ? 20u : 0u;
+        if (take_ms && (sv_open || kp_open || hold || (int32_t)(fm1_ms - take_ms) > (take == T_DELAY ? 4000 : 2500))) { take_ms = 0; ui++; }
+        page = sv_open ? 10u : kp_open ? 50u : hold ? 1u + first : sq_open ? 30u : mpage ? 40u + mpage : take_ms ? 20u : 0u;
         if (ui != ui_drawn || page != page_drawn || fm1_ms - frame_ms >= 33u) {
             int text = ui != ui_drawn || page != page_drawn;
             frame_ms = fm1_ms;
@@ -3179,6 +3399,7 @@ web_step: ;
                 lcd_fill(0, 20, 240, 178, C_BLACK);                  /* another kind of page */
             idle_ok = 1;
             if (sv_open) { if (text) draw_save(); }
+            else if (kp_open) draw_keypage(fm1_ms);
             else if (!hold && sq_open) draw_seq(fm1_ms);
             else if (hold) draw_edit(first, row, 1, fm1_ms);
             else if (mpage) draw_mpage(fm1_ms);

@@ -1,0 +1,41 @@
+# the key: ARP's page; KNOB 1 the root (D), KNOB 2 the scale (MINOR): a chromatic run of keys comes out in D minor;
+# GLO there: a new key. Then the sequencer's page: GLO = new notes for the steps, in key; PLAY. Then RANDOM on a page
+# of MAIN (the delay), and on a synth's page (its filter; held: the whole synth)
+1700 btn 10
+1800 enc 2 2
+1900 enc 3 2
+2000 shot
+2100 keys 0x1
+2250 keys 0x2
+2400 keys 0x4
+2550 keys 0x8
+2700 keys 0x10
+2850 keys 0x20
+3000 keys 0x40
+3150 keys 0x80
+3200 shot
+3300 keys 0
+3500 btn 7
+3600 shot
+3800 btn 11
+4000 btn 7
+4100 shot
+4200 btn 12
+6700 shot
+6900 btn 12
+7100 btn 11
+7200 enc 1 5
+7400 btn 7
+7500 shot
+7700 keys 0x4880
+8300 keys 0
+8500 btn 6
+8600 enc 1 3
+8800 btn 7
+8900 shot
+9100 btndown 7
+9900 btnup 7
+10000 shot
+10100 keys 0x80
+10500 keys 0
+11000 end

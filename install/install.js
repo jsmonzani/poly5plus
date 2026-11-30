@@ -4,8 +4,8 @@
 import { Updater, OUR_LOADER } from "./fm1ota.js";
 import { productOf, logicalImage, sha256hex } from "./fm1pkg.js";
 
-const PKG = { file: "poly5-1.2.fwsc", version: "1.2", product: "FM-1_945",
-              sha256: "2ed5bcd9cfbb88a6774206ed15703e1b43583d208bff9a5d5616f130f507761b" };
+const PKG = { file: "poly5-1.3.fwsc", version: "1.3", product: "FM-1_945",
+              sha256: "c8ccdac52467e3e7d7ed87afc18828b79a088f6ea7bbcddfed6ff6b98f57bdb1" };
 const DEMO = new URLSearchParams(location.search).has("demo");   // the page without a device: for looking at it only
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

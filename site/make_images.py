@@ -19,8 +19,9 @@ SCRIPT = """
 2500 keys 0x4890
 2900 shot
 3500 keys 0
-4000 btndown 10
-4800 btnup 10
+4000 btn 10
+4300 enc 4 3
+4600 btn 8
 5100 keys 0x10
 5300 keys 0x810
 5500 shot
@@ -54,9 +55,8 @@ SCRIPT = """
 20400 btn 12
 20000 enc 2 30
 23200 btn 10
-23500 btn 10
-23800 btn 10
-24100 btn 10
+23500 enc 5 4
+23800 btn 8
 24400 keys 0x4890
 25300 shot
 25800 keys 0
@@ -113,8 +113,9 @@ HERO = """
 7750 keys 0
 7800 keys 0x20000
 8050 keys 0
-8300 btndown 10
-9100 btnup 10
+8300 btn 10
+8600 enc 4 3
+8900 btn 8
 9400 keys 0x10
 9600 keys 0
 9700 keys 0x800

@@ -30,10 +30,10 @@ LINE = [A3, C4, E4, G4, A4, G4, E4, C4]
 def loops():
     L = {}
     # RANDOM play mode: a line scattering over the synths
-    s = [ev(1500, "btndown", 10), ev(2300, "btnup", 10)] + notes(2600, LINE * 4, 220)
+    s = [ev(1500, "btn", 10), ev(1800, "enc", 4, 3), ev(2100, "btn", 8)] + notes(2600, LINE * 4, 220)
     L["random"] = (s, 2600, 8600)
     # the RANDOM arpeggiator on a held chord
-    s = [ev(1500 + i * 250, "btn", 10) for i in range(4)] + [ev(2600, "keys", hex(A3 | C4 | E4 | G4)), ev(9500, "keys", 0)]
+    s = [ev(1500, "btn", 10), ev(1800, "enc", 5, 4), ev(2100, "btn", 8)] + [ev(2600, "keys", hex(A3 | C4 | E4 | G4)), ev(9500, "keys", 0)]
     L["arp-random"] = (s, 3000, 9000)
     # a synth's page: its wave changes as SELECT turns
     s = [ev(1500, "btn", 2)] + notes(1900, [A3, E4] * 18, 400, 0.85) + [ev(2700 + i * 1200, "enc", 0, 1) for i in range(6)]

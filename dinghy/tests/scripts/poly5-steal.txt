@@ -1,6 +1,7 @@
-# UNISON (ARP twice): chords one after the other, each needing more voices than there are: no clicks where voices are taken
+# UNISON (ARP's page, KNOB 3 a click; HOME): chords one after the other, each needing more voices than there are: no clicks where voices are taken
 50 btn 10
-70 btn 10
+70 enc 4 1
+90 btn 8
 300 keys 0x4880
 700 keys 0x1200
 1100 keys 0x4880

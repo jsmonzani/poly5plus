@@ -1,28 +1,26 @@
-# the arpeggiator: ARP tapped = the style (UP), a chord held: its notes one after the other through the round robin;
-# then DOWN, UP-DOWN; ARP held = the play mode; ARP OFF again
+# the arpeggiator: ARP = its page; KNOB 4 there = the style (UP), a chord held: its notes one after the other through
+# the round robin; then DOWN, UP-DOWN; KNOB 3 = the play mode (UNISON); the ARP off again; HOME: back
 200 btn 10
+300 enc 5 1
 400 keys 0x4880
 500 shot
 2600 shot
 3000 keys 0
-3400 btn 10
+3400 enc 5 1
 3600 keys 0x4880
 5600 keys 0
-5800 btn 10
-5900 btn 10
+5800 enc 5 1
 6000 keys 0x84880
 6100 shot
 8000 keys 0
-8200 btndown 10
-9000 btnup 10
+8200 enc 4 1
 9100 shot
 9300 keys 0x4880
 11000 keys 0
-11200 btn 10
-11300 btn 10
-11400 btn 10
-11500 btn 10
+11200 enc 5 -7
 11600 shot
+11700 btn 8
 11800 keys 0x80
 12300 keys 0
+12400 shot
 13000 end

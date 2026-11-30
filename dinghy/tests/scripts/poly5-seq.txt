@@ -1,5 +1,5 @@
 # the sequencer: REC (stopped): eight steps entered one by one (a rest by SELECT, a chord), length 8; REC off; PLAY: three passes;
-# then RANDOM mode (ARP) and another patch (PRESETS) while it runs: the same notes, other synths
+# then RANDOM mode (ARP's page: KNOB 3; back to the sequencer's) and another patch (PRESETS) while it runs: the same notes, other synths
 200 btn 13
 500 keys 0x80
 590 keys 0
@@ -23,6 +23,9 @@
 3250 shot
 3850 shot
 5550 btn 10
+5650 enc 4 3
+5750 btn 8
+5850 btn 11
 7550 enc 6 1
 8150 shot
 9550 btn 12
