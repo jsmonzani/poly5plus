@@ -848,13 +848,13 @@ static uint32_t rnd(uint32_t n)
  * index and random "next" (rri, rnx). The keys and MIDI use the live ones (mode, rr_idx, rand_next, all five synths);
  * each of the two sequences has its own (see the sequencer): so a sequence never disturbs the round robin of the
  * keys, nor the other sequence's. */
-static uint32_t eligible(uint32_t md, int from_keys, uint32_t mc, uint32_t allow, uint32_t *count)
+static uint32_t eligible(uint32_t md, int from_keys, uint32_t mc, uint32_t allow, int is_seq, uint32_t *count)
 {
     uint32_t c, el = 0, n = 0;
     for (c = 0; c < NCH; c++)
         // if (chan[c].enabled && (mode != M_POLY || from_keys || !chan[c].midi_ch || chan[c].midi_ch == mc)) { el |= 1u << c; n++; }
         // JSM skip muted synths
-        if ((allow >> c & 1u) && chan[c].enabled == E_ON && (md != M_POLY || from_keys || !chan[c].midi_ch || chan[c].midi_ch == mc)) {
+        if ((allow >> c & 1u) && (is_seq || chan[c].enabled == E_ON) && (md != M_POLY || from_keys || !chan[c].midi_ch || chan[c].midi_ch == mc)) {
             el |= 1u << c;
             n++;
         }        
@@ -884,8 +884,8 @@ static uint32_t rand_pick(uint32_t el, uint32_t n, uint32_t *nx)   /* RANDOM: th
  * first synth the sequence uses (the keys: to the focused one) */
 static uint32_t route_x(uint32_t note, uint32_t vel, int from_keys, uint32_t mc, uint32_t md, uint32_t allow, uint32_t *rri, uint32_t *rnx, int is_seq)
 {
-    uint32_t c, n, el = eligible(md, from_keys, mc, allow, &n), mask = 0, rests = 0;
-    if (solo < NCH) mask = 1u << solo;            /* a synth's page is open: whatever plays, plays that synth */
+    uint32_t c, n, el = eligible(md, from_keys, mc, allow, is_seq, &n), mask = 0, rests = 0;
+    if (solo < NCH && !is_seq) mask = 1u << solo;   /* a synth's page is open: whatever plays, plays that synth */
     else if (md == M_UNISON) mask = el;
     else if (md == M_RANDOM) {
         if ((c = rand_pick(el, n, rnx)) < NCH) {
