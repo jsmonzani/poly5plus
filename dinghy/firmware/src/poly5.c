@@ -78,7 +78,7 @@ typedef struct {
  * patch's 15 letters: FACTORY_NAME.) */
 #include "poly5_patches.h"
 #define NFACTORY (sizeof FACTORY / sizeof FACTORY[0])
-#define POLY5_VER "1.3"                        /* shown on the startup animation: raise it with every release */
+#define POLY5_VER "1.4"                        /* shown on the startup animation: raise it with every release */
 static volatile chan_t chan[NCH];
 /* LENGTH (KNOB 2 on PLAY): every synth's release, and its decay if it has one, this much longer or shorter than the
  * patch says: -100 .. 0 (as the patch) .. +100. Each stops at its own end (0, 100): some get there sooner */
@@ -844,54 +844,60 @@ static uint32_t rnd(uint32_t n)
     return (rng_s >> 8) % n;
 }
 
-static uint32_t eligible(int from_keys, uint32_t mc, uint32_t *count)
+/* A note is routed by a mode (md), among the synths it may use (allow: a bit a synth) and with its own round robin
+ * index and random "next" (rri, rnx). The keys and MIDI use the live ones (mode, rr_idx, rand_next, all five synths);
+ * each of the two sequences has its own (see the sequencer): so a sequence never disturbs the round robin of the
+ * keys, nor the other sequence's. */
+static uint32_t eligible(uint32_t md, int from_keys, uint32_t mc, uint32_t allow, uint32_t *count)
 {
     uint32_t c, el = 0, n = 0;
     for (c = 0; c < NCH; c++)
         // if (chan[c].enabled && (mode != M_POLY || from_keys || !chan[c].midi_ch || chan[c].midi_ch == mc)) { el |= 1u << c; n++; }
         // JSM skip muted synths
-        if (chan[c].enabled == E_ON && (mode != M_POLY || from_keys || !chan[c].midi_ch || chan[c].midi_ch == mc)) {
+        if ((allow >> c & 1u) && chan[c].enabled == E_ON && (md != M_POLY || from_keys || !chan[c].midi_ch || chan[c].midi_ch == mc)) {
             el |= 1u << c;
             n++;
         }        
     *count = n;
     return el;
 }
-static uint32_t rr_pick(uint32_t el, uint32_t n)   /* the synth the round robin is at (NCH = none) */
+static uint32_t rr_pick(uint32_t el, uint32_t n, uint32_t idx)   /* the synth the round robin is at (NCH = none) */
 {
     uint32_t c, k;
     if (!n) return NCH;
-    k = rr_idx % n;
+    k = idx % n;
     for (c = 0; c < NCH; c++)
         if (el >> c & 1u) { if (!k) return c; k--; }
     return NCH;
 }
-static uint32_t rand_pick(uint32_t el, uint32_t n)   /* RANDOM: the synth the next note jumps to: never the same twice */
+static uint32_t rand_pick(uint32_t el, uint32_t n, uint32_t *nx)   /* RANDOM: the synth the next note jumps to: never the same twice */
 {
     uint32_t c, k;
     if (!n) return NCH;
-    if (rand_next < NCH && (el >> rand_next & 1u)) return rand_next;
+    if (*nx < NCH && (el >> *nx & 1u)) return *nx;
     k = rnd(n);
     for (c = 0; c < NCH; c++)
         if (el >> c & 1u) { if (!k) break; k--; }
-    return rand_next = c;
+    return *nx = c;
 }
-static uint32_t route_on(uint32_t note, uint32_t vel, int from_keys, uint32_t mc)   /* -> the synths it went to (bit 8+c: synth c rested) */
+/* -> the synths it went to (bit 8+c: synth c rested). is_seq: a sequence plays it: in SINGLE (M_POLY) it goes to the
+ * first synth the sequence uses (the keys: to the focused one) */
+static uint32_t route_x(uint32_t note, uint32_t vel, int from_keys, uint32_t mc, uint32_t md, uint32_t allow, uint32_t *rri, uint32_t *rnx, int is_seq)
 {
-    uint32_t c, n, el = eligible(from_keys, mc, &n), mask = 0, rests = 0;
+    uint32_t c, n, el = eligible(md, from_keys, mc, allow, &n), mask = 0, rests = 0;
     if (solo < NCH) mask = 1u << solo;            /* a synth's page is open: whatever plays, plays that synth */
-    else if (mode == M_UNISON) mask = el;
-    else if (mode == M_RANDOM) {
-        if ((c = rand_pick(el, n)) < NCH) {
+    else if (md == M_UNISON) mask = el;
+    else if (md == M_RANDOM) {
+        if ((c = rand_pick(el, n, rnx)) < NCH) {
             mask = 1u << c;
-            rand_next = NCH;
-            if (n > 1u) rand_pick(el & ~mask, n - 1u);   /* where the one after goes: decided now, so the arm can point */
+            *rnx = NCH;
+            if (n > 1u) rand_pick(el & ~mask, n - 1u, rnx);   /* where the one after goes: decided now, so the arm can point */
         }
     }
-    else if (mode == M_RR) {
-        if ((c = rr_pick(el, n)) < NCH) { mask = 1u << c; rr_idx = (rr_idx + 1u) % n; }
+    else if (md == M_RR) {
+        if ((c = rr_pick(el, n, *rri)) < NCH) { mask = 1u << c; *rri = (*rri + 1u) % n; }
     } else
-        mask = from_keys ? 1u << focus : el;
+        mask = is_seq ? (el & (0u - el)) : from_keys ? 1u << focus : el;
     for (c = 0; c < NCH; c++)
         if (mask >> c & 1u) {
             // JSM el has now only eligible synths
@@ -912,12 +918,24 @@ static uint32_t route_on(uint32_t note, uint32_t vel, int from_keys, uint32_t mc
     }
     return mask | rests;
 }
+static uint32_t route_on(uint32_t note, uint32_t vel, int from_keys, uint32_t mc)   /* the keys, MIDI, the arpeggiator: the live mode */
+{
+    return route_x(note, vel, from_keys, mc, mode, 31u, &rr_idx, &rand_next, 0);
+}
 static void route_off(uint32_t note)
 {
     uint32_t c, mask = note_mask[note & 127u];
     for (c = 0; c < NCH; c++)
         if (mask >> c & 1u) post(EV_OFF, c, note, 0);
     note_mask[note & 127u] = 0;
+}
+static void route_off_m(uint32_t note, uint32_t mask)   /* let go of the note on those synths only (a sequence's own notes) */
+{
+    uint32_t c;
+    mask &= 31u;
+    for (c = 0; c < NCH; c++)
+        if (mask >> c & 1u) post(EV_OFF, c, note, 0);
+    note_mask[note & 127u] &= (uint8_t)~mask;
 }
 static void all_off(void)
 {
@@ -1046,75 +1064,128 @@ static char *s_num(char *p, int32_t v)
     *p = 0;
     return p;
 }
-/* ---- the sequence: every patch has one (the factory's: FSEQ; yours: saved with the patch). Up to 32 steps of up to
- * 4 notes (0 = none): the pitches only; who plays them is the play mode's business (see the sequencer, below). */
-#define SQ_MAX 32u 
+/* ---- the sequences: every patch has two (the factory's: FSEQ; yours: saved with the patch). Each has up to 64 steps
+ * of up to 4 notes (0 = none): the pitches only. The two play together and share the tempo, the step division and
+ * the swing; each has its own length and gate, its own play mode (SQM: M_RR, M_RANDOM, M_UNISON, M_POLY: not the
+ * keys' mode) and its own choice among the five synths (who plays them: see the sequencer, below). */
+#define SQ_MAX 64u
 #define SQ_NN 4u
-typedef struct { uint8_t len, div, swing, bpm, gate, spare[3]; uint8_t note[SQ_MAX][SQ_NN]; } seq_t;   /* gate: 5 % of a step each (12: 60 %; 40: two steps) */
-static seq_t sq = {6, 1, 0, 118, 12, {0}, {{0}}};       /* the one that plays: a working copy, as the patch is */
-#define USEQ_VER 0x32533550u                    /* "P5S2" */
-static struct { uint32_t ver; seq_t s[16]; } useq[2];   /* your patches' sequences: U01-U16 in blob 1, U17-U32 in blob 2 */
+#define SQ_N 2u                                 /* the sequences of a patch */
+#define SQM_SET 0x80u                           /* in mode: you chose it (else an empty sequence takes the keys' mode when it is first written) */
+#define SQM(q) ((q)->mode & 3u)
+typedef struct {
+    uint8_t len, gate;                          /* gate: 5 % of a step each (12: 60 %; 40: two steps) */
+    uint8_t mode;                               /* bits 0-1: the play mode; bit 7: chosen by hand */
+    uint8_t synths;                             /* bits 0-4: the synths it plays (bit c: synth c+1) */
+    uint8_t note[SQ_MAX][SQ_NN];
+} sqt_t;
+typedef struct { uint8_t div, swing, bpm, spare; sqt_t s[SQ_N]; } seq_t;   /* 4 + 2 x 260 = 524 bytes */
+static seq_t sq = {1, 0, 118, 0, {{6, 12, M_RR, 31, {{0}}}, {6, 12, M_RR, 31, {{0}}}}};   /* the ones that play: a working copy, as the patch is */
+static uint32_t sq_sel;                         /* the sequence the page shows and the keys write: 0 or 1 */
+#define SQC (sq.s[sq_sel])
+/* USEQ_VER: raise it when the format changes: a project saved with another one is not read, its slots are empty.
+ * "P5S3": two sequences of 64 steps, 7 patches a blob (4 + 7 x 524 = 3672 bytes) */
+#define USEQ_VER 0x33533550u                    /* "P5S3" */
+#define NHALF 7u                                /* your patches in each of the two blobs (an 8th would be 4196 bytes: too many) */
+static struct { uint32_t ver; seq_t s[NHALF]; } useq[2];   /* your patches' sequences: U01-U07 in blob 1, U08-U14 in blob 2 */
+_Static_assert(sizeof useq[0] <= 4084u, "a blob of sequences must fit in a 4 KB blob");
 static const char *const NOTE_NAME[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-static uint32_t sq_open, sq_play, sq_rec, sq_pos, sq_cur, sq_next_q8, sq_dirty, sq_beat_ms;
-static uint8_t sq_who[SQ_MAX], sq_chord, sq_fresh;                          /* sq_who: 0..4 a synth, 16..20 it rested, 255 not played yet */
-static struct { uint32_t off; uint8_t note; } sq_snd[12];                   /* the notes it holds now, and until when (a long gate: several steps') */
+static uint32_t sq_open, sq_play, sq_rec, sq_next_q8, sq_dirty, sq_beat_ms;
+static uint32_t sq_pos[SQ_N], sq_curs[SQ_N];    /* each sequence's step to come, and its cursor */
+#define sq_cur sq_curs[sq_sel]                  /* the cursor of the sequence on the page */
+static uint32_t sq_grid;                        /* the steps of the common grid since the start (the swing follows it) */
+static uint32_t sq_rr[SQ_N], sq_rnx[SQ_N];      /* each sequence's own round robin index and random "next synth" (as rr_idx, rand_next) */
+static uint8_t sq_who[SQ_N][SQ_MAX], sq_chord, sq_fresh;                    /* sq_who: 0..4 a synth, 16..20 it rested, 255 not played yet */
+#define SQ_SND 24u
+static struct { uint32_t off; uint8_t note, seq, mask; } sq_snd[SQ_SND];    /* the notes they hold now, until when (a long gate: several steps'), who plays them */
 static uint8_t sq_who_init;
 static uint32_t sq_gen;                         /* counts the edits the keys make (the page's text follows) */
-static uint32_t sq_hit[SQ_MAX];                 /* when each step last sounded */
+static uint32_t sq_ui_gen, sq_ui_seen;          /* things that only change what the page shows (the sequence chosen...) */
+static uint8_t sq_fn_used, sq_seq_arm;          /* the keys did something while SEQ was held: letting it go does not close the page; SEQ was pressed on its page */
+static uint32_t sq_hit[SQ_N][SQ_MAX];           /* when each step last sounded */
 
-static void sq_step_clear(uint32_t st)
+static void sq_clr(uint32_t s, uint32_t st)
 {
     uint32_t i;
-    for (i = 0; i < SQ_NN; i++) sq.note[st][i] = 0;
+    for (i = 0; i < SQ_NN; i++) sq.s[s].note[st][i] = 0;
 }
-static uint32_t sq_top(uint32_t st)             /* a step's highest note (0: none) */
+static void sq_step_clear(uint32_t st) { sq_clr(sq_sel, st); }
+static uint32_t sq_topn(uint32_t s, uint32_t st)   /* a step's highest note (0: none) */
 {
     uint32_t i, n = 0;
-    for (i = 0; i < SQ_NN; i++) if (sq.note[st][i] > n) n = sq.note[st][i];
+    for (i = 0; i < SQ_NN; i++) if (sq.s[s].note[st][i] > n) n = sq.s[s].note[st][i];
     return n;
+}
+static uint32_t sq_top(uint32_t st) { return sq_topn(sq_sel, st); }
+static uint32_t sq_empty(uint32_t s)            /* no note anywhere in the sequence */
+{
+    uint32_t st;
+    for (st = 0; st < SQ_MAX; st++) if (sq_topn(s, st)) return 0;
+    return 1;
 }
 /* The factory patches' sequences: chord tones, in minor and in major; 6, 9 or 3 steps (against five synths the
  * round robin never falls the same way twice), eighths or quarters, 118 to the minute. A step: up to four notes.
  * (div: 0 1/4, 1 1/8; gate: 5 % of a step each) */
 typedef struct { uint8_t len, div, gate, bpm; uint8_t n[9][SQ_NN]; } fseq_t;
 #include "poly5_seqs.h"                        /* FSEQ[]: a sequence for every factory patch (tools/gen_poly5_patches.py) */
-static void sq_from_patch(uint32_t i)           /* patch i's sequence becomes the working one (NFACTORY + u: yours) */
+static void sq_empty_set(uint32_t s)            /* an empty sequence: it takes the keys' mode, all the synths */
 {
-    uint32_t st, k;
+    sqt_t *q = &sq.s[s];
+    q->len = 6; q->gate = 12; q->mode = (uint8_t)mode; q->synths = 31;
+}
+static void sq_from_patch(uint32_t i)           /* patch i's sequences become the working ones (NFACTORY + u: yours) */
+{
+    uint32_t st, k, s;
     if (i < NFACTORY) {
         return; // JSM don't load the (crappy) factory sequences ;)
     }
-    for (st = 0; st < SQ_MAX; st++) { sq_step_clear(st); sq_who[st] = 255; sq_hit[st] = 0; }
+    for (s = 0; s < SQ_N; s++)
+        for (st = 0; st < SQ_MAX; st++) { sq_clr(s, st); sq_who[s][st] = 255; sq_hit[s][st] = 0; }
     sq_who_init = 1;
     if (i < NFACTORY) {
         // JSM don't load the (crappy) factory sequences ;)
         const fseq_t *f = &FSEQ[i];
-        sq.len = f->len; sq.div = f->div; sq.swing = 0; sq.bpm = f->bpm; sq.gate = f->gate;
-        for (st = 0; st < 9u; st++) for (k = 0; k < SQ_NN; k++) sq.note[st][k] = f->n[st][k];
+        sq.div = f->div; sq.swing = 0; sq.bpm = f->bpm;
+        sq_empty_set(0); sq_empty_set(1);
+        sq.s[0].len = f->len; sq.s[0].gate = f->gate;
+        for (st = 0; st < 9u; st++) for (k = 0; k < SQ_NN; k++) sq.s[0].note[st][k] = f->n[st][k];
     } else {
-        const seq_t *u = &useq[((i - NFACTORY) / 16u) & 1u].s[(i - NFACTORY) % 16u];
-        if (useq[((i - NFACTORY) / 16u) & 1u].ver == USEQ_VER && u->len >= 1u && u->len <= SQ_MAX && u->div <= 5u && u->bpm >= 40u && u->bpm <= 240u) sq = *u;
-        else { sq.len = 6; sq.div = 1; sq.swing = 0; sq.bpm = 118; sq.gate = 12; }   /* (a patch saved before sequences: an empty one) */
-        if (sq.gate < 1u || sq.gate > 80u) sq.gate = 12;
+        const uint32_t h = (i - NFACTORY) / NHALF, j = (i - NFACTORY) % NHALF;
+        const seq_t *u = &useq[h & 1u].s[j];
+        if (useq[h & 1u].ver == USEQ_VER && u->div <= 5u && u->bpm >= 40u && u->bpm <= 240u && u->s[0].len >= 1u && u->s[0].len <= SQ_MAX && u->s[1].len >= 1u && u->s[1].len <= SQ_MAX) {
+            sq = *u;
+            for (s = 0; s < SQ_N; s++) {
+                if (sq.s[s].gate < 1u || sq.s[s].gate > 80u) sq.s[s].gate = 12;
+                if ((sq.s[s].mode & 3u) >= M_N) sq.s[s].mode = (uint8_t)mode;
+                sq.s[s].synths &= 31u;
+            }
+        } else {                                /* (a patch saved before these sequences, or never: empty ones) */
+            sq.div = 1; sq.swing = 0; sq.bpm = 118;
+            sq_empty_set(0); sq_empty_set(1);
+        }
     }
-    sq_pos = 0; sq_cur = 0;
+    for (s = 0; s < SQ_N; s++) { sq_pos[s] = 0; sq_curs[s] = 0; sq_rr[s] = 0; sq_rnx[s] = NCH; }
+    sq_grid = 0;
 }
 
 /* ---- patches, as the FM-1's other firmwares keep them: PRESETS picks one (the factory ones, then yours), SAVE
  * opens the save page, SAVE again does it. What you play is a working copy: nothing saves itself, a * after the
  * name says there are changes. 32 user patches, in one blob of the flash. */
-#define NUSER 32u
+#define NUSER (2u * NHALF)                      /* 14: two halves of NHALF, one blob each for the patches (0, 3) and for their sequences (1, 2) */
+#define NUSER_OLD 32u                           /* the old formats' */
 #define NPATCH (NFACTORY + NUSER)
 #define BANK_VER 0x35423550u                    /* "P5B5": two halves of 16 (blobs 0 and 3); a preset has 171 bytes (8 to spare) */
 #define BANK_VER4 0x34423550u                   /* "P5B4": the same halves, a preset of 157 bytes: converted at power-on */
 #define BANK_VER1 0x31423550u                   /* "P5B1": 32 in blob 0, 13 bytes a synth; "P5B2": 17: both converted at power-on */
 #define BANK_VER2 0x32423550u
 static struct { uint32_t ver; uint8_t used[16]; preset_t p[16]; } bankh[2];
-#define B_USED(u) bankh[((u) >> 4) & 1u].used[(u) & 15u]
-#define B_P(u) bankh[((u) >> 4) & 1u].p[(u) & 15u]
+/* (the blob keeps its 16 slots a half, as BANK_VER5 wrote them: only the first NHALF of each half are used, so the
+ * patches U01-U07 and U17-U23 of the older firmware are still here, as U01-U07 and U08-U14) */
+#define B_USED(u) bankh[((u) / NHALF) & 1u].used[(u) % NHALF]
+#define B_P(u) bankh[((u) / NHALF) & 1u].p[(u) % NHALF]
 static int bank_save(uint32_t u)                /* the half slot u is in */
 {
-    uint32_t h = (u >> 4) & 1u;
+    uint32_t h = (u / NHALF) & 1u;
     bankh[h].ver = BANK_VER;
     return blob_save(h ? 3u : 0u, &bankh[h], sizeof bankh[0]);
 }
@@ -1260,6 +1331,7 @@ static void patch_load(uint32_t i)
     key_root = (p->key & 15u) % 12u; key_scale = p->key >> 4 < SC_N ? p->key >> 4 : SC_OFF;
     len_off = 0;                                 /* LENGTH: as the patch */
     rr_idx = 0; rand_next = NCH; last_mask = 0;
+    { uint32_t s; for (s = 0; s < SQ_N; s++) { sq_rr[s] = 0; sq_rnx[s] = NCH; } }
     patch_i = i;
     if (!sq_play) sq_from_patch(i);              /* its sequence too; while one plays, that one goes on: the same notes, new sounds */
     dirty = 0;
@@ -1282,9 +1354,9 @@ static int patch_store(uint32_t u, const char *name)   /* the working copy into 
     B_P(u) = cur;
     B_USED(u) = 1;
     if (bank_save(u)) return -1;
-    useq[(u / 16u) & 1u].ver = USEQ_VER;        /* and its sequence */
-    useq[(u / 16u) & 1u].s[u % 16u] = sq;
-    if (blob_save(1u + ((u / 16u) & 1u), &useq[(u / 16u) & 1u], sizeof useq[0])) return -1;
+    useq[(u / NHALF) & 1u].ver = USEQ_VER;      /* and its sequences */
+    useq[(u / NHALF) & 1u].s[u % NHALF] = sq;
+    if (blob_save(1u + ((u / NHALF) & 1u), &useq[(u / NHALF) & 1u], sizeof useq[0])) return -1;
     patch_i = NFACTORY + u;
     dirty = 0;
     return 0;
@@ -2430,10 +2502,10 @@ static void draw_text(uint32_t hold, uint32_t first)   /* POLY5 left, the mode r
         p = s_put(s, "STEP ");
         p = s_num(p, (int32_t)sq_cur + 1);
         for (j = 0; j < SQ_NN; j++)
-            if (sq.note[sq_cur][j]) {
+            if (SQC.note[sq_cur][j]) {
                 *p++ = ' '; if (!j) *p++ = ' ';
-                p = s_put(p, NOTE_NAME[key_fit(sq.note[sq_cur][j]) % 12u]);   /* (as it sounds: in key) */
-                p = s_num(p, (int32_t)key_fit(sq.note[sq_cur][j]) / 12 - 1);
+                p = s_put(p, NOTE_NAME[key_fit(SQC.note[sq_cur][j]) % 12u]);   /* (as it sounds: in key) */
+                p = s_num(p, (int32_t)key_fit(SQC.note[sq_cur][j]) / 12 - 1);
             }
         if (!sq_top(sq_cur)) s_put(p, "  -");
         draw_text_box(0, 200, 240, &FONT_S, s, sq_rec ? red : C_SILK, 1);
@@ -2494,54 +2566,64 @@ static uint32_t sq_ext_ms, sq_ext_ticks, sq_ext_due;                        /* a
 static void sq_notes_off(void)                   /* all of them, now */
 {
     uint32_t i;
-    for (i = 0; i < 12u; i++)
-        if (sq_snd[i].note) { route_off(sq_snd[i].note); sq_snd[i].note = 0; }
+    for (i = 0; i < SQ_SND; i++)
+        if (sq_snd[i].note) { route_off_m(sq_snd[i].note, sq_snd[i].mask); sq_snd[i].note = 0; }
 }
 static void sq_notes_due(void)                   /* those whose gate has run out */
 {
     uint32_t i;
-    for (i = 0; i < 12u; i++)
-        if (sq_snd[i].note && (int32_t)(fm1_ms - sq_snd[i].off) >= 0) { route_off(sq_snd[i].note); sq_snd[i].note = 0; }
+    for (i = 0; i < SQ_SND; i++)
+        if (sq_snd[i].note && (int32_t)(fm1_ms - sq_snd[i].off) >= 0) { route_off_m(sq_snd[i].note, sq_snd[i].mask); sq_snd[i].note = 0; }
 }
-static uint32_t sq_step_q8(uint32_t step)        /* a step's length, ms * 256; swing: the even ones longer, the odd shorter */
+static uint32_t sq_step_q8(uint32_t step)        /* a step's length, ms * 256; swing: the even ones longer, the odd shorter (of the common grid) */
 {
     uint32_t q8 = 60000u * 256u / ((uint32_t)sq.bpm * SQ_SPQ[sq.div % 6u]);
     uint32_t sw = q8 / 300u * sq.swing;
     return step & 1u ? q8 - sw : q8 + sw;
 }
-static void sq_fire(void)                        /* the step at sq_pos sounds; on to the next */
+static void sq_fire(uint32_t s)                  /* the step of sequence s at sq_pos[s] sounds, through ITS mode and synths; on to the next */
 {
-    uint32_t i, j, who = 0, any = 0;
-    uint32_t off = (fm1_ms + ((sq_step_q8(sq_pos) >> 8) * sq.gate / 20u)) | 1u;   /* the gate: so much of a step, or of several */
+    sqt_t *q = &sq.s[s];
+    uint32_t i, j, who = 0, any = 0, len = q->len ? q->len : 1u, pos = sq_pos[s] % len;
+    uint32_t off = (fm1_ms + ((sq_step_q8(sq_grid) >> 8) * q->gate / 20u)) | 1u;   /* the gate: so much of a step, or of several */
     sq_notes_due();
     for (i = 0; i < SQ_NN; i++)
-        if (sq.note[sq_pos][i]) {
-            uint32_t n = key_fit(sq.note[sq_pos][i]), m, slot = 12;   /* (in key, if there is one: another key, another tune) */
-            for (j = 0; j < 12u; j++) {          /* the same note still held: let go first, so it strikes again */
-                if (sq_snd[j].note == n) { route_off(n); sq_snd[j].note = 0; }
-                if (!sq_snd[j].note && slot == 12u) slot = j;
+        if (q->note[pos][i]) {
+            uint32_t n = key_fit(q->note[pos][i]), m, slot = SQ_SND;   /* (in key, if there is one: another key, another tune) */
+            for (j = 0; j < SQ_SND; j++) {       /* the same note of this sequence still held: let go first, so it strikes again */
+                if (sq_snd[j].note == n && sq_snd[j].seq == s) { route_off_m(n, sq_snd[j].mask); sq_snd[j].note = 0; }
+                if (!sq_snd[j].note && slot == SQ_SND) slot = j;
             }
-            m = route_on(n, 110, 1, 0);
-            if (slot < 12u) { sq_snd[slot].note = (uint8_t)n; sq_snd[slot].off = off; }
-            else route_off(n);                   /* (no room to remember it: it is not held) */
+            m = route_x(n, 110, 1, 0, SQM(q), q->synths & 31u, &sq_rr[s], &sq_rnx[s], 1);
+            if (slot < SQ_SND) { sq_snd[slot].note = (uint8_t)n; sq_snd[slot].off = off; sq_snd[slot].seq = (uint8_t)s; sq_snd[slot].mask = (uint8_t)(m & 31u); }
+            else route_off_m(n, m & 31u);        /* (no room to remember it: it is not held) */
             who |= m; any = 1;
         }
     if (any) {
         uint32_t c;
-        sq_who[sq_pos] = 255;                    /* (none: all rested) */
-        for (c = 0; c < NCH; c++) if (who >> c & 1u) { sq_who[sq_pos] = (uint8_t)c; break; }
-        if (sq_who[sq_pos] == 255u)
-            for (c = 0; c < NCH; c++) if (who >> (8u + c) & 1u) { sq_who[sq_pos] = (uint8_t)(16u + c); break; }
-        sq_hit[sq_pos] = fm1_ms | 1u;
+        sq_who[s][pos] = 255;                    /* (none: all rested) */
+        for (c = 0; c < NCH; c++) if (who >> c & 1u) { sq_who[s][pos] = (uint8_t)c; break; }
+        if (sq_who[s][pos] == 255u)
+            for (c = 0; c < NCH; c++) if (who >> (8u + c) & 1u) { sq_who[s][pos] = (uint8_t)(16u + c); break; }
+        sq_hit[s][pos] = fm1_ms | 1u;
     }
-    if (!(sq_pos % SQ_SPQ[sq.div % 6u])) sq_beat_ms = fm1_ms | 1u;
-    sq_pos = (sq_pos + 1u) % (sq.len ? sq.len : 1u);
+    sq_pos[s] = (pos + 1u) % len;
+}
+static void sq_fire_all(void)                    /* one step of the common grid: both sequences, each at its own place */
+{
+    uint32_t s;
+    for (s = 0; s < SQ_N; s++) sq_fire(s);
+    if (!(sq_grid % SQ_SPQ[sq.div % 6u])) sq_beat_ms = fm1_ms | 1u;
+    sq_grid++;
     sq_fresh = 0;
 }
 static void sq_start(void)
 {
+    uint32_t s;
     lfo_restart = 1;
-    sq_pos = 0; sq_play = 1; sq_ext_ticks = 0; sq_ext_due = 1;
+    for (s = 0; s < SQ_N; s++) { sq_pos[s] = 0; sq_rr[s] = 0; sq_rnx[s] = NCH; }
+    sq_grid = 0;
+    sq_play = 1; sq_ext_ticks = 0; sq_ext_due = 1;
     sq_next_q8 = fm1_ms << 8;
 }
 static void sq_stop(void)
@@ -2555,13 +2637,13 @@ static void sq_tick(void)                        /* from the main loop and from 
     sq_notes_due();
     if (!sq_play) return;
     if (ext) {                                   /* a MIDI clock comes in: it is the tempo (24 ticks a quarter) */
-        if (sq_ext_due) { sq_ext_due = 0; sq_fire(); }
+        if (sq_ext_due) { sq_ext_due = 0; sq_fire_all(); }
         sq_next_q8 = fm1_ms << 8;
         return;
     }
     while ((int32_t)((fm1_ms << 8) - sq_next_q8) >= 0) {
-        uint32_t st = sq_pos;
-        sq_fire();
+        uint32_t st = sq_grid;
+        sq_fire_all();
         sq_next_q8 += sq_step_q8(st);
         if ((int32_t)((fm1_ms << 8) - sq_next_q8) > (int32_t)(200u << 8)) sq_next_q8 = fm1_ms << 8;   /* (fell behind: not a burst) */
     }
@@ -2576,33 +2658,44 @@ static void sq_clock(uint32_t st)                /* 0xF8 clock, 0xFA start, 0xFB
     else if (st == 0xFBu) sq_play = 1;
     else if (st == 0xFCu) sq_stop();
 }
+static void sq_adopt(uint32_t s)                 /* about to write a note into an empty sequence whose mode nobody chose: it takes the keys' mode */
+{
+    sqt_t *q = &sq.s[s];
+    if (!(q->mode & SQM_SET) && sq_empty(s)) {
+        q->mode = (uint8_t)mode;
+        sq_rr[s] = 0; sq_rnx[s] = NCH;
+    }
+}
 static void sq_key(uint32_t note, int down)      /* a key, while REC is on */
 {
     uint32_t st, i;
+    sqt_t *q = &SQC;                             /* (the sequence on the page: the keys write that one) */
     if (!sq_rec) {                               /* on its page: a key switches its note in the step under the cursor on and off */
         if (!sq_open || sv_open || solo < NCH || !down) return;
         st = sq_cur;
         for (i = 0; i < SQ_NN; i++)
-            if (sq.note[st][i] == note) {        /* it is in: out */
-                for (; i + 1u < SQ_NN; i++) sq.note[st][i] = sq.note[st][i + 1u];
-                sq.note[st][SQ_NN - 1u] = 0;
+            if (q->note[st][i] == note) {        /* it is in: out */
+                for (; i + 1u < SQ_NN; i++) q->note[st][i] = q->note[st][i + 1u];
+                q->note[st][SQ_NN - 1u] = 0;
                 sq_gen++;
                 return;
             }
+        sq_adopt(sq_sel);
         for (i = 0; i < SQ_NN; i++)
-            if (!sq.note[st][i]) { sq.note[st][i] = (uint8_t)note; break; }
-        if (i == SQ_NN) sq.note[st][SQ_NN - 1u] = (uint8_t)note;   /* full: the last one makes room */
-        sq_who[st] = 255;
+            if (!q->note[st][i]) { q->note[st][i] = (uint8_t)note; break; }
+        if (i == SQ_NN) q->note[st][SQ_NN - 1u] = (uint8_t)note;   /* full: the last one makes room */
+        sq_who[sq_sel][st] = 255;
         sq_gen++;
         return;
     }
     if (!down) {                                 /* step by step: all keys up: the next step */
-        if (!sq_play && sq_chord && !--sq_chord) sq_cur = (sq_cur + 1u) % (sq.len ? sq.len : 1u);
+        if (!sq_play && sq_chord && !--sq_chord) sq_cur = (sq_cur + 1u) % (q->len ? q->len : 1u);
         return;
     }
+    sq_adopt(sq_sel);
     if (sq_play) {                               /* live: into the step that is nearest now (the one just fired, or the next) */
-        uint32_t len = sq.len ? sq.len : 1u, prev = (sq_pos + len - 1u) % len;
-        st = (int32_t)(sq_next_q8 - (fm1_ms << 8)) < (int32_t)(sq_step_q8(prev) / 2u) ? sq_pos : prev;
+        uint32_t len = q->len ? q->len : 1u, prev = (sq_pos[sq_sel] + len - 1u) % len;
+        st = (int32_t)(sq_next_q8 - (fm1_ms << 8)) < (int32_t)(sq_step_q8(sq_grid - 1u) / 2u) ? sq_pos[sq_sel] % len : prev;
         if (st != sq_cur || !sq_fresh) { sq_step_clear(st); sq_fresh = 1; }
         sq_cur = st;
     } else {
@@ -2611,15 +2704,16 @@ static void sq_key(uint32_t note, int down)      /* a key, while REC is on */
         sq_chord++;
     }
     for (i = 0; i < SQ_NN; i++)
-        if (!sq.note[st][i]) { sq.note[st][i] = (uint8_t)note; break; }
-    sq_who[st] = 255;
+        if (!q->note[st][i]) { q->note[st][i] = (uint8_t)note; break; }
+    sq_who[sq_sel][st] = 255;
     sq_gen++;
 }
 
 static void sq_random(void)                      /* RANDOM on its page: a new pitch for every step that has a note (the rests stay: the
                                                   * rhythm is kept; an empty sequence: every step), two octaves from the key's root, in key */
 {
-    uint32_t st, any = 0, last = 0, len = sq.len ? sq.len : 1u, base = 48u + key_root % 12u;
+    uint32_t st, any = 0, last = 0, len = SQC.len ? SQC.len : 1u, base = 48u + key_root % 12u;
+    sq_adopt(sq_sel);
     for (st = 0; st < len; st++) if (sq_top(st)) any = 1;
     for (st = 0; st < len; st++) {
         uint32_t n;
@@ -2627,35 +2721,96 @@ static void sq_random(void)                      /* RANDOM on its page: a new pi
         n = key_fit(base + rnd(25));
         if (n == last) n = key_fit(base + rnd(25));   /* (seldom the same twice) */
         sq_step_clear(st);
-        sq.note[st][0] = (uint8_t)n; sq_who[st] = 255;
+        SQC.note[st][0] = (uint8_t)n; sq_who[sq_sel][st] = 255;
         last = n;
     }
     sq_gen++;
+}
+
+/* SEQ held, on its page: the keys are a panel (and make no sound). Black keys 1 and 2: the sequence; black key 3: its
+ * play mode, round and round; white keys 1-5: the synths it plays. The lights show what is set. (A key is counted
+ * from the FM-1's lowest, F: the black keys are 1, 3, 5, 8, 10 ...; the white ones 0, 2, 4, 6, 7 ...) */
+static const uint8_t SQF_BLACK[3] = {1, 3, 5};
+static const uint8_t SQF_WHITE[5] = {0, 2, 4, 6, 7};
+static int sq_fn_on(void) { return sq_open && !sv_open && !kp_open && solo >= NCH && (fm1_in.buttons >> BTN_SEQ & 1u); }
+static void sq_fn_key(uint32_t k)
+{
+    sqt_t *q;
+    char t[24], *p;
+    uint32_t i;
+    sq_fn_used = 1;
+    sq_ui_gen++;
+    if (k == SQF_BLACK[0] || k == SQF_BLACK[1]) {            /* the sequence: 1 or 2 */
+        sq_sel = k == SQF_BLACK[0] ? 0u : 1u;
+        t[0] = (char)('1' + sq_sel); t[1] = 0;
+        say("SEQUENCE ", t, 0);
+        return;
+    }
+    q = &SQC;
+    if (k == SQF_BLACK[2]) {                                 /* its play mode: the next one (as ARP's page turns through them) */
+        for (i = 0; i < M_N - 1u && MODE_ORDER[i] != SQM(q); i++) {}
+        q->mode = (uint8_t)(MODE_ORDER[(i + 1u) % M_N] | SQM_SET);
+        sq_rr[sq_sel] = 0; sq_rnx[sq_sel] = NCH;
+        t[0] = (char)('1' + sq_sel); t[1] = ' '; t[2] = 0;
+        say("SEQ ", t, MODE_NAME[SQM(q)]);
+        sq_gen++;
+        return;
+    }
+    for (i = 0; i < NCH; i++)
+        if (k == SQF_WHITE[i]) {                             /* a synth: in or out */
+            q->synths ^= (uint8_t)(1u << i);
+            q->synths &= 31u;
+            sq_rr[sq_sel] = 0; sq_rnx[sq_sel] = NCH;
+            p = s_put(t, "SEQ ");
+            *p++ = (char)('1' + sq_sel); *p++ = ':';
+            for (i = 0; i < NCH; i++) { *p++ = ' '; *p++ = q->synths >> i & 1u ? (char)('1' + i) : '-'; }
+            *p = 0;
+            say(t, 0, 0);
+            sq_gen++;
+            return;
+        }
+}
+static uint32_t sq_fn_led(uint32_t k)            /* SEQ held: what a key's light says */
+{
+    const sqt_t *q = &SQC;
+    uint32_t i, n;
+    if (k == SQF_BLACK[0]) return sq_sel == 0u;
+    if (k == SQF_BLACK[1]) return sq_sel == 1u;
+    if (k == SQF_BLACK[2]) {                     /* the mode: flashes its number in the cycle (RR 1, UNISON 2, SINGLE 3, RANDOM 4), then a pause */
+        uint32_t ph = fm1_ms % 1800u;
+        for (n = 0; n < M_N - 1u && MODE_ORDER[n] != SQM(q); n++) {}
+        return ph < (n + 1u) * 300u && ph % 300u < 150u;
+    }
+    for (i = 0; i < NCH; i++) if (k == SQF_WHITE[i]) return q->synths >> i & 1u;
+    return 0;
 }
 
 /* its page: the steps as glass bars on a floor, as high as their note; each in the colour of the synth that played
  * it last (a rest: its outline only), bursting when it sounds; the cursor; under them the four knobs */
 static void draw_seq(uint32_t t)
 {
-    if (!sq_who_init) { uint32_t z; sq_who_init = 1; for (z = 0; z < SQ_MAX; z++) sq_who[z] = 255; }
+    if (!sq_who_init) { uint32_t z, y; sq_who_init = 1; for (y = 0; y < SQ_N; y++) for (z = 0; z < SQ_MAX; z++) sq_who[y][z] = 255; }
 
+    const sqt_t *q = &SQC;
+    uint32_t len = q->len ? q->len : 1u;
     uint32_t page = sq_cur / 16u, i;            /* the cursor's page: you can pick a step and change it while it plays */
-    uint32_t playing = (sq_pos + (sq.len ? sq.len : 1u) - 1u) % (sq.len ? sq.len : 1u);
+    uint32_t playing = (sq_pos[sq_sel] + len - 1u) % len;
     char s[32], *p;
-    int32_t bw = 224 / (int32_t)(sq.len < 4u ? 4u : sq.len > 16u ? 16u : sq.len);   /* a short pattern: wider bars */
+    int32_t bw = 224 / (int32_t)(q->len < 4u ? 4u : q->len > 16u ? 16u : q->len);   /* a short pattern: wider bars */
     cv_begin(240, MAIN_H, C_BLACK);
     for (i = 0; i < 16u; i++) {
-        uint32_t st = page * 16u + i, n = sq_top(st % SQ_MAX), who = sq_who[st % SQ_MAX], age = sq_hit[st % SQ_MAX] ? t - sq_hit[st % SQ_MAX] : 9999u;
-        int32_t x = 8 + (int32_t)i * bw, base = 152, h, j, w = bw - 4;
-        int in = st < sq.len, now = sq_play && st == playing && age < 400u;
+        uint32_t st = page * 16u + i, n = st < SQ_MAX ? sq_topn(sq_sel, st) : 0u, who = st < SQ_MAX ? sq_who[sq_sel][st] : 255u;
+        uint32_t age = st < SQ_MAX && sq_hit[sq_sel][st] ? t - sq_hit[sq_sel][st] : 9999u;
+        int32_t x = 8 + (int32_t)i * bw, base = 124, h, j, w = bw - 4;   /* (the floor is higher than it was: the sequence's number lives under it) */
+        int in = st < q->len, now = sq_play && st == playing && age < 400u;
         uint32_t c = who < NCH ? who : who >= 16u && who < 16u + NCH ? who - 16u : NCH, k;
         uint16_t edge;
         if ((int32_t)i * bw > 224 - bw) break;
         if (!(i & 3u)) cv_rect(x, base + 4, w + 1, 1, in ? C_GREY : C_SLOT);       /* the beats */
         if (!in) { cv_rect(x + w / 2 - 1, base - 1, 3, 1, C_SLOT); continue; }
         if (!n) { cv_rect(x + 1, base - 1, w - 1, 1, st == playing && sq_play ? C_SILK : C_GREY); goto cursor; }
-        h = 8 + ((int32_t)n - 36) * 72 / 60;
-        if (h < 6) h = 6; else if (h > 80) h = 80;
+        h = 6 + ((int32_t)n - 36) * 56 / 60;
+        if (h < 5) h = 5; else if (h > 64) h = 64;
         k = age < 300u ? 255u - age * 150u / 300u : 105u;                         /* it flares when it sounds, then settles */
         edge = c < NCH ? shade(c, who >= 16u ? 90u : k + (k < 200u ? 50u : 0u)) : C_GREY;
         if (c < NCH && who < 16u) {                                                /* glass: a tint; brighter from the floor up while it sounds */
@@ -2667,12 +2822,12 @@ static void draw_seq(uint32_t t)
         cv_line(x + 3, base - h - 3, x + w + 2, base - h - 3, edge); cv_line(x + w + 2, base - h - 3, x + w + 2, base - 3, edge);
         cv_line(x + w - 1, base - 1, x + w + 2, base - 3, edge);
         for (j = 0; j < (int32_t)SQ_NN; j++)                                       /* a chord's other notes: marks at their height */
-            if (sq.note[st][j] && sq.note[st][j] != n) {
-                int32_t h2 = 8 + ((int32_t)sq.note[st][j] - 36) * 72 / 60;
-                cv_rect(x + 2, base - (h2 < 6 ? 6 : h2 > 80 ? 80 : h2), w - 4, 2, C_SILK);
+            if (q->note[st][j] && q->note[st][j] != n) {
+                int32_t h2 = 6 + ((int32_t)q->note[st][j] - 36) * 56 / 60;
+                cv_rect(x + 2, base - (h2 < 5 ? 5 : h2 > 64 ? 64 : h2), w - 4, 2, C_SILK);
             }
-        if (now && c < NCH && who < 16u && seen_hit[c] != sq_hit[st]) {            /* and it throws its sparks */
-            seen_hit[c] = sq_hit[st];
+        if (now && c < NCH && who < 16u && seen_hit[c] != sq_hit[sq_sel][st]) {    /* and it throws its sparks */
+            seen_hit[c] = sq_hit[sq_sel][st];
             part_spawn(c, x + w / 2, base - h, 12, 0, 50);
         }
     cursor:
@@ -2681,24 +2836,36 @@ static void draw_seq(uint32_t t)
         if (st == playing && sq_play) cv_rect(x + w / 2 - 2, base + 13, 5, 3, C_SILK);   /* the playhead */
     }
     part_step_draw();
-    /* the four knobs, where the knobs are: tempo, the step's length, swing, the pattern's length */
-/*    dial(30, 21, (int32_t)sq.bpm - 40, 200, shade(0, 255), "TEMPO", s_num(s, sq.bpm) ? s : s);
-    dial(90, 21, sq.div % 6u, 5, shade(1, 255), "STEP", SQ_DIV[sq.div % 6u]);
-    {
-        char g[8];
-        s_put(s_num(g, (int32_t)sq.gate * 5), "%");
-        dial(150, 21, sq.gate > 40u ? 40 : sq.gate, 40, shade(2, 255), "GATE", g);
-    }
-    dial(210, 21, sq.len, (int32_t)SQ_MAX, shade(3, 255), "LENGTH", 0);*/
+    /* the four knobs, where the knobs are: tempo, the step's length, gate, the pattern's length. Tempo and step
+     * are the two sequences' together; the gate and the length are those of the sequence on the page. */
     // JSM
     big_dial(0, (int32_t)sq.bpm - 40, 200, shade(0, 255), "TEMPO", s_num(s, sq.bpm) ? s : s);
     big_dial(1, sq.div % 6u, 5, shade(1, 255), "STEP", SQ_DIV[sq.div % 6u]);
     {
         char g[8];
-        s_put(s_num(g, (int32_t)sq.gate * 5), "%");
-        big_dial(2, sq.gate > 40u ? 40 : sq.gate, 40, shade(2, 255), "GATE", g);
+        s_put(s_num(g, (int32_t)q->gate * 5), "%");
+        big_dial(2, q->gate > 40u ? 40 : q->gate, 40, shade(2, 255), "GATE", g);
     }
-    big_dial(3, sq.len, (int32_t)SQ_MAX, shade(3, 255), "LENGTH", 0);
+    big_dial(3, q->len, (int32_t)SQ_MAX, shade(3, 255), "LENGTH", 0);
+
+    /* bottom left: the sequence on the page, big; beside it its play mode and its synths (lit: the ones it plays) */
+    {
+        static const char *const MSHORT[M_N] = {"SINGLE", "RR", "UNISON", "RANDOM"};
+        char d[2] = {(char)('1' + sq_sel), 0}, sy[2] = {0, 0};
+        int32_t y0 = MAIN_H - 32;
+        cv_rect(0, y0 - 1, 100, 34, C_BLACK);
+        cv_text(6, y0, &FONT_L, d, sq_fn_on() ? C_AMBER : C_SILK);
+        cv_text(34, y0 + 1, &FONT_S, MSHORT[SQM(q)], q->mode & SQM_SET ? C_AMBER : C_SILK);
+        for (i = 0; i < NCH; i++) {
+            sy[0] = (char)('1' + i);
+            cv_text(34 + (int32_t)i * 12, y0 + 17, &FONT_S, sy, q->synths >> i & 1u ? shade(i, 255) : C_SLOT);
+        }
+    }
+    if (q->len > 16u) {                                                            /* the steps shown: another 16 when the cursor goes there */
+        char r[12], *rp = s_num(r, (int32_t)page * 16 + 1);
+        *rp++ = '-'; rp = s_num(rp, (int32_t)((page + 1u) * 16u < q->len ? (page + 1u) * 16u : q->len));
+        cv_text(236 - text_w(&FONT_S, r), MAIN_H - 16, &FONT_S, r, C_GREY);
+    }
 
     (void)p;
     cv_blit(0, MAIN_Y);
@@ -2755,7 +2922,7 @@ static void arp_tick(void)                       /* with sq_tick: often */
     arp_next_q8 += step;
     if ((int32_t)((fm1_ms << 8) - arp_next_q8) > (int32_t)(200u << 8)) arp_next_q8 = (fm1_ms << 8) + step;
     arp_off_all();                               /* (a gate of a step or more: until the next) */
-    off = (fm1_ms + ((step >> 8) * (sq.gate > 19u ? 19u : sq.gate) / 20u)) | 1u;
+    off = (fm1_ms + ((step >> 8) * (sq.s[0].gate > 19u ? 19u : sq.s[0].gate) / 20u)) | 1u;
     for (i = 0; i < n; i++) { s[i] = arp_note[i]; v[i] = arp_vel[i]; }
     if (arp != AR_PLAYED && arp != AR_CHORD)       /* by pitch */
         for (i = 1; i < n; i++)
@@ -2828,6 +2995,11 @@ static void keys_in(void)
     k_prev = keys;
     if (!(down | up)) return;
     for (k = 0; k < 27u; k++) {
+        if (down >> k & 1u && sq_fn_on()) {      /* SEQ held on its page: the keys are a panel, and silent */
+            sq_fn_key(k);
+            k_held[k] = 0;
+            continue;
+        }
         if (down >> k & 1u && sv_open && sv_act == A_SAVE) {   /* naming a patch: the keys are letters, and silent */
             sv_type(k); sv_typed = 1;
             k_held[k] = 0;
@@ -2892,7 +3064,10 @@ static void app_idle(void)
  *                harmonic minor, the modes, pentatonics, blues): with one, whatever you play is moved into the key;
  *                KNOB 3: the PLAY mode: ROUND ROBIN, UNISON, SINGLE, RANDOM (each note jumps to a random synth);
  *                KNOB 4: the ARPeggiator: OFF, then its styles. ARP again, or HOME: back
- *   SEQ          the sequencer's page (KNOB 1-4: tempo, step length, swing, length; SELECT: a step; ALGORITHM: its note)
+ *   SEQ          the sequencer's page (KNOB 1-4: tempo, step length, gate, length; SELECT: a step; ALGORITHM: its note).
+ *                Two sequences of 64 steps play together (same tempo and step; own gate, length, mode, synths). SEQ held
+ *                on its page, the keys choose: black 1, 2: the sequence on the page; black 3: its play mode (it flashes
+ *                its number); white 1-5: the synths it plays. Lit: what is set. Let go with nothing pressed: back.
  *   PLAY         the sequence starts / stops. REC: stopped: step by step (a note or chord, let go: the next step);
  *                playing: what you play goes onto the steps; held 1.2 s: the sequence is cleared
  *   OCT- OCT+    the keys' octave
@@ -3005,22 +3180,22 @@ static void app_main(void)
             }
         }
         if (!got[0] && !got[1]) {
-            if (!blob_load(0, old, 36u + NUSER * (16u + NCH * 17u + 12u)) && ((const uint32_t *)(const void *)old)[0] == BANK_VER2) csz = 17;
-            else if (!blob_load(0, old, 36u + NUSER * (16u + NCH * 13u + 12u)) && ((const uint32_t *)(const void *)old)[0] == BANK_VER1) csz = 13;
-            if (csz) {
-                const uint8_t *o = old + 4u + NUSER;
+            if (!blob_load(0, old, 36u + NUSER_OLD * (16u + NCH * 17u + 12u)) && ((const uint32_t *)(const void *)old)[0] == BANK_VER2) csz = 17;
+            else if (!blob_load(0, old, 36u + NUSER_OLD * (16u + NCH * 13u + 12u)) && ((const uint32_t *)(const void *)old)[0] == BANK_VER1) csz = 13;
+            if (csz) {                          /* (the old 32 slots, as they were laid out in the two halves: 16 and 16) */
+                const uint8_t *o = old + 4u + NUSER_OLD;
                 uint32_t psz = 16u + NCH * csz + 12u, any = 0;
-                for (k = 0; k < NUSER; k++, o += psz) {
-                    preset_t *d = &B_P(k);
+                for (k = 0; k < NUSER_OLD; k++, o += psz) {
+                    preset_t *d = &bankh[(k >> 4) & 1u].p[k & 15u];
                     uint8_t *dst = &d->mode;
-                    B_USED(k) = old[4u + k];
+                    bankh[(k >> 4) & 1u].used[k & 15u] = old[4u + k];
                     any |= old[4u + k];
                     for (i = 0; i < 16u; i++) d->name[i] = (char)o[i];
                     for (c = 0; c < NCH; c++)
                         for (i = 0; i < csz; i++) ((uint8_t *)&d->ch[c])[i] = o[16u + c * csz + i];
                     for (i = 0; i < 12u; i++) dst[i] = o[16u + NCH * csz + i];
                 }
-                if (any) for (h = 0; h < 2u; h++) bank_save(h * 16u);
+                if (any) for (h = 0; h < 2u; h++) bank_save(h * NHALF);
             }
         }
     }
@@ -3120,7 +3295,17 @@ web_step: ;
         if (solo < NCH) { hold = 1u << solo; first = solo; }
 
         /* the sequencer: SEQ its page; PLAY; REC (tapped: on / off; held: clear) */
-        if (b & (1u << BTN_SEQ)) { sq_open = !sq_open; sv_open = 0; kp_open = 0; solo = NCH; hold = 0; first = NCH; ui++; }
+        /* SEQ: its page. Pressed on its page it is held for the keys' functions (the sequence, its mode, its synths):
+         * let go with nothing done, the page closes as before */
+        if (b & (1u << BTN_SEQ)) {
+            sq_fn_used = 0;
+            if (sq_open && !sv_open) sq_seq_arm = 1;
+            else { sq_open = 1; sq_seq_arm = 0; sv_open = 0; kp_open = 0; solo = NCH; hold = 0; first = NCH; ui++; }
+        }
+        if (rel & (1u << BTN_SEQ)) {
+            if (sq_seq_arm && !sq_fn_used) { sq_open = 0; ui++; }
+            sq_seq_arm = 0;
+        }
         if (b & (1u << BTN_PLAY) && !hold) { if (sq_play) sq_stop(); else sq_start(); ui++; }
         // The long press of REC doesn't work -> SEQ + REC = clear instead
         if (b & (1u << BTN_REC)) {
@@ -3149,22 +3334,22 @@ web_step: ;
 
             if ((d = fm1_enc_take(ENC_KNOB1)) != 0) { v = (int32_t)sq.bpm + d; sq.bpm = (uint8_t)(v < 40 ? 40 : v > 240 ? 240 : v); sq_dirty = 1; ui++; }
             if ((d = fm1_enc_take(ENC_KNOB2)) != 0) { v = (int32_t)sq.div + d; sq.div = (uint8_t)(v < 0 ? 0 : v > 5 ? 5 : v); sq_dirty = 1; ui++; }
-            if ((d = fm1_enc_take(ENC_KNOB3)) != 0) { v = (int32_t)sq.gate + d; sq.gate = (uint8_t)(v < 1 ? 1 : v > 80 ? 80 : v); sq_dirty = 1; ui++; }   /* 5 % .. 400 % of a step */
+            if ((d = fm1_enc_take(ENC_KNOB3)) != 0) { v = (int32_t)SQC.gate + d; SQC.gate = (uint8_t)(v < 1 ? 1 : v > 80 ? 80 : v); sq_dirty = 1; ui++; }   /* 5 % .. 400 % of a step (this sequence's) */
             if ((d = fm1_enc_take(ENC_KNOB4)) != 0) {
-                v = (int32_t)sq.len + d; sq.len = (uint8_t)(v < 1 ? 1 : v > (int32_t)SQ_MAX ? (int32_t)SQ_MAX : v);
-                if (sq_pos >= sq.len) sq_pos = 0;
-                if (sq_cur >= sq.len) sq_cur = sq.len - 1u;
+                v = (int32_t)SQC.len + d; SQC.len = (uint8_t)(v < 1 ? 1 : v > (int32_t)SQ_MAX ? (int32_t)SQ_MAX : v);
+                if (sq_pos[sq_sel] >= SQC.len) sq_pos[sq_sel] = 0;
+                if (sq_cur >= SQC.len) sq_cur = SQC.len - 1u;
                 sq_dirty = 1; ui++;
             }
-            if ((d = fm1_enc_take(ENC_SELECT)) != 0) { v = (int32_t)sq_cur + d; sq_cur = (uint32_t)(v < 0 ? 0 : v >= (int32_t)sq.len ? (int32_t)sq.len - 1 : v); ui++; }
+            if ((d = fm1_enc_take(ENC_SELECT)) != 0) { v = (int32_t)sq_cur + d; sq_cur = (uint32_t)(v < 0 ? 0 : v >= (int32_t)SQC.len ? (int32_t)SQC.len - 1 : v); ui++; }
             if ((d = fm1_enc_take(ENC_ALGORITHM)) != 0) {   /* the step's note: up and down; under the lowest: no note */
-                if (!sq_top(sq_cur)) { if (d > 0) sq.note[sq_cur][0] = (uint8_t)key_step(59, d); }   /* (an empty step: a C4 to start from) */
+                if (!sq_top(sq_cur)) { if (d > 0) { sq_adopt(sq_sel); SQC.note[sq_cur][0] = (uint8_t)key_step(59, d); } }   /* (an empty step: a C4 to start from) */
                 else {                          /* (with a key: from note to note of it) */
                     uint32_t j, low = 255;
-                    for (j = 0; j < SQ_NN; j++) if (sq.note[sq_cur][j] && sq.note[sq_cur][j] < low) low = sq.note[sq_cur][j];
+                    for (j = 0; j < SQ_NN; j++) if (SQC.note[sq_cur][j] && SQC.note[sq_cur][j] < low) low = SQC.note[sq_cur][j];
                     if ((int32_t)key_step(low, d) < 24) sq_step_clear(sq_cur);
                     else for (j = 0; j < SQ_NN; j++)
-                        if (sq.note[sq_cur][j]) { v = (int32_t)key_step(sq.note[sq_cur][j], d); if (v <= 108) sq.note[sq_cur][j] = (uint8_t)v; }
+                        if (SQC.note[sq_cur][j]) { v = (int32_t)key_step(SQC.note[sq_cur][j], d); if (v <= 108) SQC.note[sq_cur][j] = (uint8_t)v; }
                 }
                 sq_dirty = 1; ui++;
             }
@@ -3256,9 +3441,9 @@ web_step: ;
                     //sq_random();
                     //say(key_scale ? "NEW NOTES, IN KEY" : "NEW NOTES", 0, 0);
                     // JSM GLO on SEQ = sequence cleared
-                    for (k = 0; k < SQ_MAX; k++) sq_step_clear(k), sq_who[k] = 255, sq_hit[k] = 0;
+                    for (k = 0; k < SQ_MAX; k++) sq_step_clear(k), sq_who[sq_sel][k] = 255, sq_hit[sq_sel][k] = 0;   /* (the one on the page) */
                     sq_cur = 0;  sq_gen++;
-                    say("SEQUENCE CLEARED", 0, 0);
+                    { char t2[2] = {(char)('1' + sq_sel), 0}; say("SEQUENCE ", t2, " CLEARED"); }
                     ui++;
                 } else if (mpage) {             /* an effect */
                     rand_mpage(mpage);
@@ -3411,7 +3596,8 @@ web_step: ;
         for (k = 0; k < 27u; k++)
 {
             uint32_t on = k_prev >> k & 1u, nt = (uint32_t)((int32_t)KEY0 + 12 * k_oct) + k;
-            if (sq_open && !sv_open && !hold && (sq.note[sq_cur][0] == nt || sq.note[sq_cur][1] == nt || sq.note[sq_cur][2] == nt || sq.note[sq_cur][3] == nt)) on = 1;
+            if (sq_fn_on()) on = sq_fn_led(k);   /* SEQ held: the keys show the sequence, its mode, its synths */
+            else if (sq_open && !sv_open && !hold && (SQC.note[sq_cur][0] == nt || SQC.note[sq_cur][1] == nt || SQC.note[sq_cur][2] == nt || SQC.note[sq_cur][3] == nt)) on = 1;
             fm1_led_key(KEY_LED(k), on);
         }
         fm1_led_key(BTN_OCT_DOWN, hold ? chan[first].octave < 0 : k_oct < 0);
@@ -3428,7 +3614,7 @@ web_step: ;
 
         if (popup[0] && (int32_t)(fm1_ms - popup_until) > 0) { popup[0] = 0; ui++; }
         if (sq_gen != sq_gen_seen) dirty = 1;
-        if (sq_gen != sq_gen_seen || sq_cur != sq_cur_seen) { sq_gen_seen = sq_gen; sq_cur_seen = sq_cur; ui++; }
+        if (sq_gen != sq_gen_seen || sq_cur != sq_cur_seen || sq_ui_gen != sq_ui_seen) { sq_gen_seen = sq_gen; sq_cur_seen = sq_cur; sq_ui_seen = sq_ui_gen; ui++; }
         spin = rnd_ms && fm1_ms - rnd_ms < 450u;
 
         /* the patch and the octave you are on, kept 2 s after the change, when nothing sounds (an erase stalls the sound) */
