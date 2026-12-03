@@ -1042,7 +1042,7 @@ static char *s_num(char *p, int32_t v)
 }
 /* ---- the sequence: every patch has one (the factory's: FSEQ; yours: saved with the patch). Up to 32 steps of up to
  * 4 notes (0 = none): the pitches only; who plays them is the play mode's business (see the sequencer, below). */
-#define SQ_MAX 32u
+#define SQ_MAX 32u 
 #define SQ_NN 4u
 typedef struct { uint8_t len, div, swing, bpm, gate, spare[3]; uint8_t note[SQ_MAX][SQ_NN]; } seq_t;   /* gate: 5 % of a step each (12: 60 %; 40: two steps) */
 static seq_t sq = {6, 1, 0, 118, 12, {0}, {{0}}};       /* the one that plays: a working copy, as the patch is */
@@ -1075,9 +1075,13 @@ typedef struct { uint8_t len, div, gate, bpm; uint8_t n[9][SQ_NN]; } fseq_t;
 static void sq_from_patch(uint32_t i)           /* patch i's sequence becomes the working one (NFACTORY + u: yours) */
 {
     uint32_t st, k;
+    if (i < NFACTORY) {
+        return; // JSM don't load the (crappy) factory sequences ;)
+    }
     for (st = 0; st < SQ_MAX; st++) { sq_step_clear(st); sq_who[st] = 255; sq_hit[st] = 0; }
     sq_who_init = 1;
     if (i < NFACTORY) {
+        // JSM don't load the (crappy) factory sequences ;)
         const fseq_t *f = &FSEQ[i];
         sq.len = f->len; sq.div = f->div; sq.swing = 0; sq.bpm = f->bpm; sq.gate = f->gate;
         for (st = 0; st < 9u; st++) for (k = 0; k < SQ_NN; k++) sq.note[st][k] = f->n[st][k];
@@ -1634,6 +1638,15 @@ static void dial(int32_t cx, int32_t cy, int32_t v, int32_t max, uint16_t col, c
     cv_text(cx - text_w(&FONT_S, s) / 2, cy - 8, &FONT_S, s, C_SILK);
     cv_text(cx - text_w(&FONT_S, name) / 2, cy + 19, &FONT_S, name, col);
 }
+// JSM
+static void big_dial(int32_t id,  int32_t v, int32_t max, uint16_t col, const char *name, const char *txt)   /* txt: instead of the number */
+{
+    char s[8];
+    int32_t cy = 30 * id; 
+    if (txt) s_put(s, txt); else s_num(s, v);
+    cv_text(10 , cy, &FONT_L, name, C_WHITE);
+    cv_text(230 - text_w(&FONT_L, s), cy, &FONT_L, s, C_WHITE);
+}
 static int32_t filt_h(int32_t x, int32_t fc, int32_t q)   /* a lowpass drawn: flat, a bump at fc, the fall (0..30 + q) */
 {
     int32_t d = x - fc, ad = d < 0 ? -d : d, h = d <= 0 ? 30 : d > 26 ? 0 : 30 - d * 30 / 26;
@@ -1749,7 +1762,7 @@ static void g_wave(uint32_t c, uint32_t t, uint32_t l)   /* the wave, running; i
     cv_rect(84, 110, 152, 1, C_SLOT);
     {
         int32_t sz = 14 + (int32_t)(l * 4u / 255u);
-        shape_solid(40, 106, sz, sz * 9 / 5, chan[c].wave % W_N, rot[c], c, l, 1, shade(c, 170u + l * 85u / 255u));
+        shape_solid(152, 40, /*JSM 40, 106,*/ sz, sz * 9 / 5, chan[c].wave % W_N, rot[c], c, l, 1, shade(c, 170u + l * 85u / 255u));
     }
 }
 static void g_amp(uint32_t c, uint32_t t, uint32_t l)    /* attack, decay, sustain, release: filled */
@@ -2054,11 +2067,7 @@ static void draw_edit(uint32_t c, uint32_t row, uint32_t count, uint32_t t)
     uint16_t col = shade(c, 255);
     cv_begin(240, MAIN_H, C_BLACK);
 
-    for (i = 0; i < 4u; i++) {                  /* the four knobs, where the knobs are */
-        const item_t *it = &PAGES[row % NPAGE][i];
-        if (it->kind != K_NONE)
-            dial(30 + (int32_t)i * 60, 21, item_get(c, it), it->max, col, it->name, item_text(s, c, it));
-    }
+
     for (i = 0; i < NPAGE; i++)                 /* which page (ALGORITHM turns them): at the bottom, in the middle */
         cv_rect(120 - (int32_t)NPAGE * 6 + (int32_t)i * 12, 171, 9, 2, i == row ? col : C_SLOT);
 
@@ -2092,6 +2101,13 @@ static void draw_edit(uint32_t c, uint32_t row, uint32_t count, uint32_t t)
     if (chan[c].octave >= 0) *p++ = '+';
     s_num(p, chan[c].octave);
     cv_text(238 - text_w(&FONT_S, s), 153, &FONT_S, s, C_GREY);
+
+    for (i = 0; i < 4u; i++) {                  /* the four knobs, where the knobs are */
+        const item_t *it = &PAGES[row % NPAGE][i];
+        if (it->kind != K_NONE)
+            //dial(30 + (int32_t)i * 60, 21, item_get(c, it), it->max, col, it->name, item_text(s, c, it));
+            big_dial((int32_t)i, item_get(c, it), it->max, col, it->name, item_text(s, c, it));
+    }    
     cv_blit(0, MAIN_Y);
 }
 
@@ -2188,11 +2204,11 @@ static void draw_mpage(uint32_t t)              /* a page of MAIN (ALGORITHM): f
     uint32_t i;
     char s[16];
     cv_begin(240, MAIN_H, C_BLACK);
-    for (i = 0; i < 4u; i++) {
+    /*JSM for (i = 0; i < 4u; i++) {
         const item_t *it = &MPAGES[mpage % NMPAGE][i];
         if (it->kind != K_NONE)
             dial(30 + (int32_t)i * 60, 21, item_get(0, it), it->max, shade(i, 255), it->name, item_text(s, 0, it));
-    }
+    }*/
     for (i = 0; i < NMPAGE; i++)                /* which page: at the bottom, in the middle */
         cv_rect(120 - (int32_t)NMPAGE * 6 + (int32_t)i * 12, 171, 9, 2, i == mpage ? C_AMBER : C_SLOT);
     if (MPAGES[mpage % NMPAGE][3].kind == K_ONOFF && (cur.fx_off >> MPAGES[mpage % NMPAGE][3].off & 1u)) {   /* switched off: says so */
@@ -2210,6 +2226,13 @@ static void draw_mpage(uint32_t t)              /* a page of MAIN (ALGORITHM): f
     case MP_LOFI: g_tape(t); break;
     default: g_master(t); break;
     }
+
+    // JSM
+    for (i = 0; i < 4u; i++) {
+        const item_t *it = &MPAGES[mpage % NMPAGE][i];
+        if (it->kind != K_NONE)
+            big_dial(i, item_get(0, it), it->max, shade(i, 255), it->name, item_text(s, 0, it)); // JSM
+    }    
 foot:
     cv_text(2, 153, &FONT_S, MPAGE_NAME[mpage % NMPAGE], C_AMBER);
     cv_blit(0, MAIN_Y);
@@ -2229,22 +2252,26 @@ static char *key_text(char *p)                  /* C MINOR */
 }
 static void draw_keypage(uint32_t t)
 {
-    static const uint8_t WHITE[7] = {0, 2, 4, 5, 7, 9, 11}, BLACK[5] = {1, 3, 6, 8, 10}, BX[5] = {0, 1, 3, 4, 5};
+    /*static const uint8_t WHITE[7] = {0, 2, 4, 5, 7, 9, 11}, BLACK[5] = {1, 3, 6, 8, 10}, BX[5] = {0, 1, 3, 4, 5};
     const int32_t X0 = 8, Y0 = 64, WW = 16, WH = 78, BW = 10, BH = 46;
-    const uint16_t lit = RGB(44, 100, 210);       /* in key: a deep blue, darker than any synth's colour; the root: white */
+    const uint16_t lit = RGB(44, 100, 210);       // in key: a deep blue, darker than any synth's colour; the root: white */
     uint8_t snd[12];
     uint32_t i, mi = 0;
-    char s[32];
+    //char s[32];
     (void)t;
     for (i = 0; i < 12u; i++) snd[i] = 0;
     for (i = 0; i < 128u; i++) snd[i % 12u] |= note_mask[i];
     for (i = 0; i < M_N; i++) if (MODE_ORDER[i] == mode) mi = i;
     cv_begin(240, MAIN_H, C_BLACK);
-    dial(30, 21, (int32_t)(key_root % 12u) + 1, 12, shade(0, 255), "KEY", NOTE_NAME[key_root % 12u]);
+    big_dial(0, (int32_t)(key_root % 12u) + 1, 12, shade(0, 255), "KEY", NOTE_NAME[key_root % 12u]);
+    big_dial(1, (int32_t)key_scale, (int32_t)SC_N - 1, shade(1, 255), "SCALE", SCALE_DIAL[key_scale % SC_N]);
+    big_dial(2, (int32_t)mi + 1, (int32_t)M_N, shade(2, 255), "PLAY", MODE_DIAL[mode % M_N]);
+    big_dial(3, (int32_t)arp, (int32_t)AR_N - 1, shade(3, 255), "ARP", ARP_DIAL[arp % AR_N]);
+    /*dial(30, 21, (int32_t)(key_root % 12u) + 1, 12, shade(0, 255), "KEY", NOTE_NAME[key_root % 12u]);
     dial(90, 21, (int32_t)key_scale, (int32_t)SC_N - 1, shade(1, 255), "SCALE", SCALE_DIAL[key_scale % SC_N]);
     dial(150, 21, (int32_t)mi + 1, (int32_t)M_N, shade(2, 255), "PLAY", MODE_DIAL[mode % M_N]);
     dial(210, 21, (int32_t)arp, (int32_t)AR_N - 1, shade(3, 255), "ARP", ARP_DIAL[arp % AR_N]);
-    for (i = 0; i < 26u; i++) {                 /* the white keys, then the black ones over them */
+    for (i = 0; i < 26u; i++) {                 // the white keys, then the black ones over them 
         int black = i >= 14u;
         uint32_t k = black ? i - 14u : i, pc = black ? BLACK[k % 5u] : WHITE[k % 7u], c;
         int32_t x = black ? X0 + ((int32_t)(k / 5u) * 7 + BX[k % 5u] + 1) * WW - BW / 2 : X0 + (int32_t)k * WW;
@@ -2259,7 +2286,8 @@ static void draw_keypage(uint32_t t)
     }
     cv_text(2, 153, &FONT_S, "KEY", C_AMBER);
     if (key_scale) key_text(s); else s_put(s, "EVERY NOTE AS PLAYED");
-    cv_text(238 - text_w(&FONT_S, s), 153, &FONT_S, s, key_scale ? C_SILK : C_GREY);
+    cv_text(238 - text_w(&FONT_S, s), 153, &FONT_S, s, key_scale ? C_SILK : C_GREY);*/
+    
     cv_blit(0, MAIN_Y);
 }
 
@@ -2648,14 +2676,24 @@ static void draw_seq(uint32_t t)
     }
     part_step_draw();
     /* the four knobs, where the knobs are: tempo, the step's length, swing, the pattern's length */
-    dial(30, 21, (int32_t)sq.bpm - 40, 200, shade(0, 255), "TEMPO", s_num(s, sq.bpm) ? s : s);
+/*    dial(30, 21, (int32_t)sq.bpm - 40, 200, shade(0, 255), "TEMPO", s_num(s, sq.bpm) ? s : s);
     dial(90, 21, sq.div % 6u, 5, shade(1, 255), "STEP", SQ_DIV[sq.div % 6u]);
     {
         char g[8];
         s_put(s_num(g, (int32_t)sq.gate * 5), "%");
         dial(150, 21, sq.gate > 40u ? 40 : sq.gate, 40, shade(2, 255), "GATE", g);
     }
-    dial(210, 21, sq.len, (int32_t)SQ_MAX, shade(3, 255), "LENGTH", 0);
+    dial(210, 21, sq.len, (int32_t)SQ_MAX, shade(3, 255), "LENGTH", 0);*/
+    // JSM
+    big_dial(0, (int32_t)sq.bpm - 40, 200, shade(0, 255), "TEMPO", s_num(s, sq.bpm) ? s : s);
+    big_dial(1, sq.div % 6u, 5, shade(1, 255), "STEP", SQ_DIV[sq.div % 6u]);
+    {
+        char g[8];
+        s_put(s_num(g, (int32_t)sq.gate * 5), "%");
+        big_dial(2, sq.gate > 40u ? 40 : sq.gate, 40, shade(2, 255), "GATE", g);
+    }
+    big_dial(3, sq.len, (int32_t)SQ_MAX, shade(3, 255), "LENGTH", 0);
+
     (void)p;
     cv_blit(0, MAIN_Y);
 }
@@ -3078,6 +3116,13 @@ web_step: ;
         /* the sequencer: SEQ its page; PLAY; REC (tapped: on / off; held: clear) */
         if (b & (1u << BTN_SEQ)) { sq_open = !sq_open; sv_open = 0; kp_open = 0; solo = NCH; hold = 0; first = NCH; ui++; }
         if (b & (1u << BTN_PLAY) && !hold) { if (sq_play) sq_stop(); else sq_start(); ui++; }
+        // The long press of REC doesn't work -> SEQ + REC = clear instead
+        if (b & (1u << BTN_REC)) {
+            sq_rec = !sq_rec; sq_chord = 0;
+            if (sq_rec && !sq_play) { sq_open = 1; sv_open = 0; kp_open = 0; solo = NCH; hold = 0; first = NCH; }   // step by step: on its page
+            ui++;
+        }
+       /*        
         if (b & (1u << BTN_REC)) { rec_ms = fm1_ms | 1u; }
         if (rec_ms && (fm1_in.buttons & (1u << BTN_REC)) && fm1_ms - rec_ms > 1200u) {
             for (k = 0; k < SQ_MAX; k++) sq_step_clear(k), sq_who[k] = 255, sq_hit[k] = 0;
@@ -3088,12 +3133,14 @@ web_step: ;
         if (rel & (1u << BTN_REC) && rec_ms) {
             rec_ms = 0;
             sq_rec = !sq_rec; sq_chord = 0;
-            if (sq_rec && !sq_play) { sq_open = 1; sv_open = 0; kp_open = 0; solo = NCH; hold = 0; first = NCH; }   /* step by step: on its page */
+            if (sq_rec && !sq_play) { sq_open = 1; sv_open = 0; kp_open = 0; solo = NCH; hold = 0; first = NCH; }   // step by step: on its page
             ui++;
         }
+        */
         if (sq_open && !sv_open && !hold) {     /* its page's knobs */
             int32_t d, v;
             if (b & (1u << BTN_HOME)) { sq_open = 0; ui++; }
+
             if ((d = fm1_enc_take(ENC_KNOB1)) != 0) { v = (int32_t)sq.bpm + d; sq.bpm = (uint8_t)(v < 40 ? 40 : v > 240 ? 240 : v); sq_dirty = 1; ui++; }
             if ((d = fm1_enc_take(ENC_KNOB2)) != 0) { v = (int32_t)sq.div + d; sq.div = (uint8_t)(v < 0 ? 0 : v > 5 ? 5 : v); sq_dirty = 1; ui++; }
             if ((d = fm1_enc_take(ENC_KNOB3)) != 0) { v = (int32_t)sq.gate + d; sq.gate = (uint8_t)(v < 1 ? 1 : v > 80 ? 80 : v); sq_dirty = 1; ui++; }   /* 5 % .. 400 % of a step */
@@ -3200,8 +3247,13 @@ web_step: ;
                     key_text(t2);
                     say(t2, 0, 0);
                 } else if (sq_open) {           /* the sequence's notes */
-                    sq_random();
-                    say(key_scale ? "NEW NOTES, IN KEY" : "NEW NOTES", 0, 0);
+                    //sq_random();
+                    //say(key_scale ? "NEW NOTES, IN KEY" : "NEW NOTES", 0, 0);
+                    // JSM GLO on SEQ = sequence cleared
+                    for (k = 0; k < SQ_MAX; k++) sq_step_clear(k), sq_who[k] = 255, sq_hit[k] = 0;
+                    sq_cur = 0;  sq_gen++;
+                    say("SEQUENCE CLEARED", 0, 0);
+                    ui++;
                 } else if (mpage) {             /* an effect */
                     rand_mpage(mpage);
                     say("NEW ", MPAGE_NAME[mpage % NMPAGE], 0);
