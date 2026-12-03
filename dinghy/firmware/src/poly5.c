@@ -848,7 +848,12 @@ static uint32_t eligible(int from_keys, uint32_t mc, uint32_t *count)
 {
     uint32_t c, el = 0, n = 0;
     for (c = 0; c < NCH; c++)
-        if (chan[c].enabled && (mode != M_POLY || from_keys || !chan[c].midi_ch || chan[c].midi_ch == mc)) { el |= 1u << c; n++; }
+        // if (chan[c].enabled && (mode != M_POLY || from_keys || !chan[c].midi_ch || chan[c].midi_ch == mc)) { el |= 1u << c; n++; }
+        // JSM skip muted synths
+        if (chan[c].enabled == E_ON && (mode != M_POLY || from_keys || !chan[c].midi_ch || chan[c].midi_ch == mc)) {
+            el |= 1u << c;
+            n++;
+        }        
     *count = n;
     return el;
 }
@@ -889,12 +894,13 @@ static uint32_t route_on(uint32_t note, uint32_t vel, int from_keys, uint32_t mc
         mask = from_keys ? 1u << focus : el;
     for (c = 0; c < NCH; c++)
         if (mask >> c & 1u) {
-            if (chan[c].enabled != E_ON && solo >= NCH) {   /* OFF: its turn, and nothing sounds */
+            // JSM el has now only eligible synths
+            /*if (chan[c].enabled != E_ON && solo >= NCH) {   // OFF: its turn, and nothing sounds 
                 rest_ms[c] = fm1_ms | 1u;
                 mask &= ~(1u << c);
                 rests |= 256u << c;
                 continue;
-            }
+            }*/
             post(EV_ON, c, note, vel); hit_ms[c] = fm1_ms | 1u;
         }
     note_mask[note & 127u] |= (uint8_t)mask;
