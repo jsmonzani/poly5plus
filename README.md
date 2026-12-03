@@ -1,3 +1,14 @@
+# POLY5 PLUS
+An unofficial fork of Poly5 by questron5000. Use at your own risk.
+Changes:
+- Large font
+- 2 sequences instead of one, each with their own length. 
+- each sequence can specify their playing mode (round robin, unisson, etc...) and their affected synths
+- on the SEQ page, hold SEQ, then black keys 1 and 2 to switch between sequences, black key 3 to change the playing mode. White keys 1 to 5 select the synths affected by the sequence
+- hold GLO on SEQ to clear the sequence.
+- Saving reflect the changes, with fewer projets. They should all fit in the available 4Kb of each blob. Dinghy 16k slots are unused yet.
+
+Original doc below
 # POLY5
 
 Five synths in one, for the M-VAVE FM-1. Every note you play goes to the next synth in turn (round robin), or to a random one, or to all of them, or to one. It's lofi and melodic, with heavy tape wow and flutter, noise used on purpose, 24 factory patches each with its own sequence, an arpeggiator, a step sequencer, and eight master effects.
